@@ -20,6 +20,14 @@ behaviour goes through the branch output. Four questions:
                    and measure fact F1 and NQ F1. alpha=0 must reproduce the
                    pre-write numbers (sanity); a gain that appears at some
                    alpha before NQ drops would mean a usable write exists.
+  5. transfer      (--transfer) Does the gain survive a different prompt? Written
+                   facts and the unwritten probe set are scored with the standard
+                   5-shot prompt, the same shots reversed, only 2 shots, and no
+                   shots, at alpha=0 and alpha=1. "net" = gain on written facts
+                   minus change on the probe set: what is left once a general
+                   prompt/format effect is taken out. A write made with
+                   write_fewshot that only works under the exact prompt it was
+                   written in shows up as net ~ 0 in the variants.
 
 Only a dry-run was done off the 4090; numbers from a dry-run mean nothing.
 """
@@ -180,6 +188,7 @@ def main() -> int:
     parser.add_argument("--alphas", default="0,0.25,0.5,1.0", help="interpolation points of section 4")
     parser.add_argument("--eval-n", type=int, default=300, help="questions per set in section 4")
     parser.add_argument("--out", default=None, help="result file (default results/diagnose.jsonl)")
+    parser.add_argument("--transfer", action="store_true", help="section 5: score the written facts under other prompts")
     args = parser.parse_args()
     cfg = build_config(args)
     cfg.backbone_dtype = "float32"
@@ -296,6 +305,33 @@ def main() -> int:
         print(f"    alpha={row['alpha']!s:>10}  fact F1={f['f1']:6.2f}  NQ F1={n['f1']:6.2f}  ({row['seconds']}s)")
     set_memory_enabled(mounted, True)
     report["dose_response"] = dose
+
+    # ---- section 5: prompt transfer ----
+    if args.transfer:
+        probe_all = protocol["triviaqa_probe"]
+        probe_eval = [probe_all[i] for i in spread(len(probe_all), args.eval_n)]
+        variants = {
+            "std_5shot": fewshot,
+            "reversed_5shot": fewshot[::-1],
+            "2shot": fewshot[:2],
+            "0shot": [],
+        }
+        scores = {}
+        for alpha in (0.0, 1.0):
+            load_memory_state_dict(mounted, interpolate(init, final, alpha))
+            for name, shots in variants.items():
+                f = eval_qa(model, tok, device, facts_eval, shots, cfg, limit=len(facts_eval))["f1"]
+                pr = eval_qa(model, tok, device, probe_eval, shots, cfg, limit=len(probe_eval))["f1"]
+                scores[(name, alpha)] = (f, pr)
+        print("\n[diagnose] prompt transfer (written facts vs unwritten probe; alpha 0 = warm-up, 1 = final)")
+        print("    prompt           facts a0  facts a1  d_facts   probe a0  probe a1  d_probe   net(d_facts - d_probe)")
+        transfer = []
+        for name in variants:
+            (f0, p0), (f1, p1) = scores[(name, 0.0)], scores[(name, 1.0)]
+            net = (f1 - f0) - (p1 - p0)
+            transfer.append({"prompt": name, "facts_a0": f0, "facts_a1": f1, "probe_a0": p0, "probe_a1": p1, "net": net})
+            print(f"    {name:15s}  {f0:8.2f}  {f1:8.2f}  {f1 - f0:+7.2f}   {p0:8.2f}  {p1:8.2f}  {p1 - p0:+7.2f}   {net:+8.2f}")
+        report["transfer"] = transfer
 
     out = Path(args.out) if args.out else ROOT / "results" / ("diagnose_dry_run.jsonl" if args.dry_run else "diagnose.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
