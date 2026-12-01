@@ -60,7 +60,8 @@ class Config:
     max_banks: int = 12
     new_bank_key_init: str = "query_kmeans"
     new_bank_v_init: str = "zero"
-    init_bias_margin: float = 0.1
+    # top-k each grown bank retrieves per head and chain step (None = top_k_per_step)
+    grown_bank_top_k: Optional[int] = None
     base_bank_freeze_on_grow: bool = True
 
     # --- fixed data protocol (spec §2) ---
@@ -163,6 +164,7 @@ class Config:
 
         assert len(self.bank_grid_sides) >= 1 and all(m >= 2 for m in self.bank_grid_sides)
         assert len(self.bank_grid_sides) <= self.max_banks
+        assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
         self.init_total_experts = sum(m * m for m in self.bank_grid_sides)
         cap = self.max_total_experts if self.allow_large_memory else min(
             self.max_total_experts, MAX_EXPERTS_4090

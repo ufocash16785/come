@@ -122,8 +122,24 @@ class ExpertBank(nn.Module):
 
 
 class DynamicCoEPEERLayer(nn.Module):
-    """ffn_type="dynamic_coe_peer": Chunk-Guided CoE over a dynamic
-    sum-of-squares PEER Bank pool (coe_peer_v2_dynamic_spec.md §2)."""
+    """Chunk-Guided CoE over a dynamic sum-of-squares PEER Bank pool.
+
+    Two kinds of Banks:
+
+    * base pool -- the banks from `cfg.bank_grid_sides`. They compete in one
+      exact global Top-k with one shared softmax (v2 spec §2.2).
+    * grown banks -- appended later by `add_bank`. They do NOT compete with
+      the base pool: each retrieves its own top-`grown_k` slots and has its
+      own softmax, and its output is simply added. Competing was the first
+      design and it could not work: with one shared softmax a grown bank that
+      wins a slot rescales every other slot's weight even with w_up = 0, so
+      the mount-time identity forced the bank to be unroutable, and an
+      unrouted bank never receives a gradient. Retrieval that is additive
+      makes the identity exact (w_up = 0 contributes exactly 0, the base
+      pool's top-k and softmax are untouched) and the bank trainable at once.
+      The price: a grown bank answers every token (no routing isolation) and
+      adds `grown_k` active slots per head and chain step.
+    """
 
     def __init__(self, cfg: Config):
         super().__init__()
@@ -137,6 +153,8 @@ class DynamicCoEPEERLayer(nn.Module):
         self.alpha = cfg.window_fusion_alpha
         self.bank_bias_mode = cfg.bank_bias_mode
         self.use_homogeneous_batching = cfg.use_homogeneous_batching
+        self.n_base = len(cfg.bank_grid_sides)  # banks[:n_base] = base pool, the rest are grown
+        self.grown_k = cfg.grown_bank_top_k or cfg.top_k_per_step
 
         self.banks = nn.ModuleList(
             [
@@ -204,15 +222,17 @@ class DynamicCoEPEERLayer(nn.Module):
     def _retrieve_global(
         self, q1: torch.Tensor, q2: torch.Tensor, step_t: int
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (scores, bank_ids, local_ids), each [B, T, h, k]. Exactly
-        equivalent to brute-force Top-k over all N=sum(m_b^2) experts (§2.2)."""
+        """Returns (scores, bank_ids, local_ids), each [B, T, h, k], over the
+        BASE pool only. Exactly equivalent to brute-force Top-k over all
+        N=sum(m_b^2) base experts (§2.2). Grown banks are retrieved apart."""
+        base_banks = self.banks[: self.n_base]
         all_scores: List[torch.Tensor] = []
         all_bank_ids: List[torch.Tensor] = []
         all_local_ids: List[torch.Tensor] = []
 
-        if self.use_homogeneous_batching and len(self.banks) > 1:
+        if self.use_homogeneous_batching and self.n_base > 1:
             groups: Dict[int, List[int]] = {}
-            for b_idx, bank in enumerate(self.banks):
+            for b_idx, bank in enumerate(base_banks):
                 groups.setdefault(bank.side, []).append(b_idx)
 
             for _, b_indices in groups.items():
@@ -252,7 +272,7 @@ class DynamicCoEPEERLayer(nn.Module):
                     all_local_ids.append(idx_g)
                     all_bank_ids.append(b_id_tensor)
         else:
-            for b_idx, bank in enumerate(self.banks):
+            for b_idx, bank in enumerate(base_banks):
                 idx, sc = product_key_topk_single_bank(
                     q1, q2, bank.keys1[step_t], bank.keys2[step_t], self.k
                 )
@@ -285,7 +305,7 @@ class DynamicCoEPEERLayer(nn.Module):
 
         peer_out = torch.zeros_like(x)
         x_exp = x.unsqueeze(2).unsqueeze(3)  # [B,T,1,1,d]
-        for b_idx, bank in enumerate(self.banks):
+        for b_idx, bank in enumerate(self.banks[: self.n_base]):
             mask = bank_ids == b_idx
             if not mask.any():
                 continue
@@ -295,21 +315,38 @@ class DynamicCoEPEERLayer(nn.Module):
             act = torch.sigmoid((down * x_exp).sum(-1))  # [B,T,h,k]
             contrib = (weights * mask.to(weights.dtype) * act).unsqueeze(-1) * up
             peer_out = peer_out + contrib.sum(dim=(2, 3))
+
+        # global (cross-bank) flat id = running offset + local id, for metrics
+        offsets = torch.zeros_like(bank_ids)
+        running = 0
+        for b_idx, bank in enumerate(self.banks[: self.n_base]):
+            offsets = torch.where(bank_ids == b_idx, torch.full_like(offsets, running), offsets)
+            running += bank.n_experts
+        trace_ids = [(offsets + local_ids).detach()]
+        trace_banks = [bank_ids.detach()]
+
+        # Grown banks: additive retrieval, own top-k and own softmax. With
+        # w_up = 0 the contribution below is exactly 0.
+        for g_idx in range(self.n_base, len(self.banks)):
+            bank = self.banks[g_idx]
+            idx, sc = product_key_topk_single_bank(
+                q1, q2, bank.keys1[step_t], bank.keys2[step_t], self.grown_k
+            )
+            w = F.softmax(sc, dim=-1)  # [B,T,h,k_g]
+            act = torch.sigmoid((bank.w_down(idx) * x_exp).sum(-1))
+            peer_out = peer_out + ((w * act).unsqueeze(-1) * bank.w_up(idx)).sum(dim=(2, 3))
+            trace_ids.append((idx + running).detach())
+            trace_banks.append(torch.full_like(idx, g_idx))
+            running += bank.n_experts
         peer_out = peer_out / max(self.h, 1)
 
         if self.shared_expert is not None:
             peer_out = peer_out + self.shared_expert(x)
 
-        # global (cross-bank) flat id = running offset + local id, for metrics
-        offsets = torch.zeros_like(bank_ids)
-        running = 0
-        for b_idx, bank in enumerate(self.banks):
-            offsets = torch.where(bank_ids == b_idx, torch.full_like(offsets, running), offsets)
-            running += bank.n_experts
-        global_ids = (offsets + local_ids).detach()
+        global_ids = torch.cat(trace_ids, dim=-1)
         self._last_indices = global_ids
         self._step_indices.append(global_ids)
-        self._last_bank_ids.append(bank_ids.detach())
+        self._last_bank_ids.append(torch.cat(trace_banks, dim=-1))
 
         return self.gamma[step_t] * peer_out
 
@@ -341,17 +378,16 @@ class DynamicCoEPEERLayer(nn.Module):
         key_init: Optional[str] = None,
         v_init: Optional[str] = None,
         freeze_existing: Optional[bool] = None,
-        init_bias_margin: Optional[float] = None,
     ) -> int:
-        """Dynamically append a new m_new^2 Bank without touching existing
-        Bank tensors/indices (§2.3). Delegates the cold-start math to
-        `bank_initializer.py` so it can be unit-tested in isolation."""
+        """Dynamically append a new m_new^2 grown Bank without touching
+        existing Bank tensors/indices (§2.3). It joins as an additive bank
+        (see the class docstring), so no routing-score calibration is needed.
+        Delegates the cold-start math to `bank_initializer.py`."""
         from bank_initializer import seed_new_bank
 
         key_init = key_init or self.cfg.new_bank_key_init
         v_init = v_init or self.cfg.new_bank_v_init
         freeze_existing = self.cfg.base_bank_freeze_on_grow if freeze_existing is None else freeze_existing
-        init_bias_margin = self.cfg.init_bias_margin if init_bias_margin is None else init_bias_margin
 
         ref = self.banks[0].w_down.weight
         new_bank = ExpertBank(
@@ -360,7 +396,7 @@ class DynamicCoEPEERLayer(nn.Module):
             chain_depth=self.C,
             n_heads=self.h,
             query_dim=self.query_dim,
-            bank_bias_mode=self.bank_bias_mode,
+            bank_bias_mode="none",  # grown banks do not compete, so there is no score scale to calibrate
         ).to(device=ref.device, dtype=ref.dtype)
 
         seed_new_bank(
@@ -369,7 +405,6 @@ class DynamicCoEPEERLayer(nn.Module):
             calib_inputs=calib_inputs,
             key_init=key_init,
             v_init=v_init,
-            init_bias_margin=init_bias_margin,
         )
 
         if freeze_existing:

@@ -91,7 +91,7 @@ h_out = FFN_orig(h) + Δ_mem(h)
 | 2b 暖身 | 骨幹凍結，背景語料上訓練基底 Bank | 背景 val loss 不高於基準；路由未崩潰（見 §4.1）；NQ F1 下降 ≤ 1 點 | 同上 |
 | 3 baseline | full FT、LoRA、靜態 sparse memory | 遺忘排序與 Meta 同向（見 §4.2） | `continual_update.py`、`compare_stage3.py` |
 | 4 動態 Bank | 新事實寫入新 Bank，舊 Bank 凍結 | 同寫入 F1 下 NQ 下降小於靜態 | 未實作 |
-| 5 消融 | C=2、成長策略、bias 校準 | — | 未實作 |
+| 5 消融 | C=2、成長策略、成長 Bank 的加法式 vs 競爭式設計 | — | 未實作 |
 
 階段 2b 結束時另存每個 slot 在背景語料上的存取次數，供階段 3 的 TF-IDF 式 slot 選擇使用。
 

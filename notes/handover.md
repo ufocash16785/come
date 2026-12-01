@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 44 個通過） |
+| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 48 個通過） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -22,7 +22,7 @@
 
 1. full FT 在低學習率（≤ 1e-6）學得最多（+23.8 F1）、遺忘近乎測不到；LoRA 上限約 +3.6；**靜態 sparse memory 在任何學習率都學不進去**（最高 +0.27，在雜訊內）。
 2. sparse 失敗的原因**未明**：寫入規則不好（H1），或掛載點／讀出路徑不對（H2）。分辨它的實驗 `memory_adam` 已實作、**尚未實跑**。
-3. 階段 4 要用的 `add_bank` 冷啟動有一個**已驗證的缺陷**：新 Bank 在掛載後永遠選不進 Top-k，因此不會被訓練（§6 P1）。階段 4 開工前必須先解決。
+3. `add_bank` 原本有一個缺陷：新 Bank 掛載後永遠選不進 Top-k，因此不會被訓練。**已修**，改成「加法式」新 Bank（§2.7、§6 P1）；代價是新 Bank **不再提供路由隔離**（§6 P1b），這是階段 4 的核心風險，要用真實資料檢驗。
 
 **接手後的前三件事**：
 
@@ -39,8 +39,8 @@
 | 假說 | 內容 | 現況 |
 |---|---|---|
 | **H3**（核心） | 只更新「新知識相對高激活」的少數微專家，舊任務衰退遠低於 full FT 與 LoRA | **此協定下無法驗證**：靜態 sparse 學不進去；full FT 低學習率本身幾乎不忘，沒有可超越的空間（§7） |
-| H4 | 總專家數相等時，「凍結基底 Bank + 動態追加新 Bank」的遺忘低於固定池稀疏覆寫 | 未開始；有前置阻礙（§6 P1、P3） |
-| H5 | 新 Bank 用新資料查詢向量做子鍵播種，加上 `w_up=0`，可同時做到「第 0 步零衝擊」與「新知識能路由進新 Bank」 | **零衝擊成立；可路由性目前不成立**（§6 P1） |
+| H4 | 總專家數相等時，「凍結基底 Bank + 動態追加新 Bank」的遺忘低於固定池稀疏覆寫 | 未開始；前置阻礙為 P3（記憶分支在此掛載點存不存得下事實）與 P1b（無路由隔離） |
+| H5 | 新 Bank 用新資料查詢向量做子鍵播種，加上 `w_up=0`，可同時做到「第 0 步零衝擊」與「新知識能路由進新 Bank」 | 改成加法式後兩者都成立（恆等逐位元精確、立刻可訓練），但**不再有路由隔離**（§6 P1b）；子鍵播種是否有益未驗證 |
 | H6 | 同邊長 Bank 打包成 3D 張量批次檢索，多 Bank 吞吐折損 ≤ 15% | 等價性已有單元測試；**吞吐未量測** |
 | H1 | 固定活躍神經元數下，鏈長 C ≥ 2 在多跳推理上勝過 C = 1 | 降為消融項；**未做**。v1 當初在合成資料上無法判定 |
 | H2 | 因果視窗路由（W > 1）改善消歧並提高相鄰 token 專家重用 | 程式保留（預設關閉）；**未做** |
@@ -94,31 +94,46 @@ z_p = (1-α)·x_p + α·x̄_p ,     q = QueryNorm(W_q · z_p)
 
 ### 2.5 動態平方和微專家池（Sum-of-Squares Bank pool）
 
-總專家數 `N = Σ_b m_b²`（例：`64²+32²+32² = 6144`），打破單一網格只能是 `m²` 的限制，並允許執行期追加。
+總專家數 `N = Σ_b m_b²`（例：`64²+32²+32² = 6144`），打破單一網格只能是 `m²` 的限制，並允許執行期追加。Bank 分兩類：
 
-- 每個 Bank `b`：邊長 `m_b`、`w_down_b, w_up_b ∈ R^{m_b² × d}`、各鏈步獨立子鍵表 `keys1_b, keys2_b ∈ R^{[C,h,m_b,d_q/2]}`、可學習分數偏置 `β_{t,b} ∈ R^{[C,h,1]}`（`bank_bias_mode=learnable`）。
-- **兩層精確全域 Top-k**：(1) 各 Bank 內獨立做 Product Key 檢索，取 `k'_b = min(m_b, k)` 個候選；(2) 候選分數加上該 Bank 的偏置 `β`，跨 Bank 拼接後取全域 Top-k。因為全域前 k 名必然屬於各自 Bank 的前 k 名，結果與對全部 `N` 個專家暴力搜尋**完全等價**（單元測試 `test_sum_of_squares_global_topk_matches_brute_force`）。
-- 全域專家編號 = 前面所有 Bank 的專家數累加 + 該 Bank 內編號（路由計數與 `add_bank` 都依賴「既有編號永不改變」）。
+- **基底池**：`cfg.bank_grid_sides` 給的初始 Bank。彼此競爭同一個全域 Top-k、共用一個 softmax（下述）。
+- **成長 Bank**：之後由 `add_bank` 追加。**不與基底池競爭**，見 §2.7。
+
+每個 Bank `b`：邊長 `m_b`、`w_down_b, w_up_b ∈ R^{m_b² × d}`、各鏈步獨立子鍵表 `keys1_b, keys2_b ∈ R^{[C,h,m_b,d_q/2]}`；基底池的 Bank 另有可學習分數偏置 `β_{t,b} ∈ R^{[C,h,1]}`（`bank_bias_mode=learnable`，用來平衡不同大小、不同成熟度的 Bank 的分數尺度），成長 Bank 沒有偏置。
+
+- **基底池的兩層精確全域 Top-k**：(1) 各 Bank 內獨立做 Product Key 檢索，取 `k'_b = min(m_b, k)` 個候選；(2) 候選分數加上該 Bank 的偏置 `β`，跨 Bank 拼接後取全域 Top-k。因為全域前 k 名必然屬於各自 Bank 的前 k 名，結果與對全部基底專家暴力搜尋**完全等價**（單元測試 `test_sum_of_squares_global_topk_matches_brute_force`）。
+- 全域專家編號 = 前面所有 Bank（基底池在前、成長 Bank 依追加順序在後）的專家數累加 + 該 Bank 內編號；路由計數與 `add_bank` 都依賴「既有編號永不改變」。
 - 合法性：`Σ_b min(m_b, k) ≥ k`，確保候選總數夠取 k 個。
 
 ### 2.6 同尺寸分組向量化（Homogeneous Tile Batching）
 
 把邊長相同的多個 Bank 的子鍵堆成 `[G, h, m, d_q/2]`，用一次 `einsum` 完成整組檢索，再做跨組全域歸併，避免逐 Bank 啟動 kernel。等價性已有單元測試（`test_homogeneous_batching_matches_naive_loop`）；**吞吐收益未在 4090 上量測**。`use_torch_compile` 在 v1 spec 有定義，**本專案未實作**。
 
-### 2.7 `add_bank`：動態掛載新 Bank 與冷啟動
+### 2.7 `add_bank`：動態掛載成長 Bank（加法式）
 
 呼叫 `layer.add_bank(m_new, calib_inputs, ...)` 時不改動既有 Bank 的張量與編號，依序做：
 
-1. **子鍵播種**（`new_bank_key_init`）：用校準輸入跑無梯度前向，收集各鏈步的查詢向量，前後兩半分別做 K-Means（群數 `m_new`）當作新 Bank 的子鍵初值；`query_sample` 為抽樣；`random` 保留預設隨機初始化。
-2. **輸出歸零**（`new_bank_v_init`）：`w_up` 初始化為 0（`zero`）或 `N(0,1e-4)`（`small_normal`），`w_down` 為標準常態。掛載瞬間新 Bank 的輸出貢獻嚴格為 0。
-3. **偏置校準**（`bank_bias_mode=learnable`）：設定 `β_{t,new}` 使新 Bank 掛載初期的路由分數關係符合預期（細節與**問題**見下）。
-4. **凍結**（`base_bank_freeze_on_grow=true`）：凍結該層全部既有參數（含各 Bank、query 投影、共享專家），只訓練新 Bank 的 `w_down, w_up, keys1, keys2, bank_bias`。
+1. **子鍵播種**（`new_bank_key_init`）：用校準輸入（新知識批次）跑無梯度前向，收集各鏈步的查詢向量，前後兩半分別做 K-Means（群數 `m_new`）當作新 Bank 的子鍵初值，使不同 slot 服務不同的新資料查詢；`query_sample` 為抽樣；`random` 保留預設隨機初始化。
+2. **輸出歸零**（`new_bank_v_init`）：`w_up` 初始化為 0（`zero`）或 `N(0,1e-4)`（`small_normal`），`w_down` 為標準常態。
+3. **凍結**（`base_bank_freeze_on_grow=true`）：凍結該層全部既有參數（含各 Bank、query 投影、共享專家），只訓練新 Bank 的 `w_down, w_up, keys1, keys2`。
 
-**與 v2 spec 的差異（實作解讀）**：
+**成長 Bank 的檢索是加法式的**：每個成長 Bank 在每個鏈步、每個 head 各自取 Top-`grown_k`（`grown_bank_top_k`，預設等於 `top_k_per_step`）個 slot，用**自己的 softmax** 算權重，輸出直接加到基底池的輸出上：
 
-- spec 第 3 步要求新 Bank 在新資料上的分數**略高於**基底 Bank 的第 k 名門檻。實作改為「worst-case 下限」：`β = min_over_batch(既有 Bank 第 k 名分數) − max_over_batch(新 Bank 最佳分數) − init_bias_margin`，保證在校準批次的**每個位置**新 Bank 都排不進 Top-k。理由：單元測試要求 `add_bank` 前後對舊輸入的輸出差 < 1e-6，而 `w_up=0` 並不足以保證這點（見 §6 P1）。最初用的中位數版本會讓約一半位置翻轉，已棄用。
-- K-Means 是簡化版（隨機取點初始化、5 次迭代、以**內積**而非歐氏距離指派；token 數少於群數時改為有放回抽樣），不是 Mini-Batch K-Means。
-- 子鍵播種與偏置校準共用同一份 `calib_inputs`。
+```
+PEER_t(x) = (1/h)·Σ_head [ Σ_{j∈基底池全域TopK} softmax_基底(s)_j·σ(u_j·x)·v_j
+                         + Σ_{成長Bank g} Σ_{j∈TopK_g} softmax_g(s)_j·σ(u_j·x)·v_j ]
+```
+
+為什麼不讓成長 Bank 參與全域競爭（這是 v2 spec 的原設計，也是本專案最初的實作）：所有被選中的專家共用一個 softmax，成長 Bank 只要搶到一個名額，即使 `w_up=0`（自身輸出為零）也會讓其他名額的權重被重新歸一化，舊輸入的輸出就變了。為了守住「掛載前後對舊輸入輸出不變」，當時把偏置校準成 worst-case 下限，保證新 Bank 在校準批次的每個位置都排不進 Top-k；而沒被選中的專家沒有梯度，偏置也沒有梯度，所以新 Bank **永遠無法被訓練**。這個缺陷已用合成資料驗證（經校準後新 Bank 被選中比例為 0.000，無校準為 0.14–0.33），並因此改成加法式。
+
+加法式的性質：
+
+- **掛載時恆等是逐位元精確的**（`w_up=0` 的貢獻恰為 0，基底池的 Top-k 與 softmax 完全不受影響），與校準方式無關，單元測試涵蓋（含 eval／train 兩種模式）。
+- **成長 Bank 立刻可訓練**：每個 token 都會選中它的 slot，`w_up` 一開始就有梯度。
+- **代價（重要）**：成長 Bank **對每個 token 都有回應**，不再有「舊輸入因分數低而不選它」的路由隔離；每個鏈步多 `grown_k` 個活躍 slot（破壞等計算量）；`bank_bias` 對成長 Bank 無意義，故不建立。H4 所依賴的「舊任務遺忘低」現在只能來自：基底池凍結，以及成長 Bank 學到的輸出對舊輸入影響小。這要用真實資料量測（§6 P1b）。
+- 成長 Bank 逐個迴圈檢索，不做同尺寸分組向量化（H6 只涵蓋基底池）。
+
+**與 v2 spec 的其他差異**：K-Means 是簡化版（隨機取點初始化、5 次迭代、以**內積**而非歐氏距離指派；token 數少於群數時改為有放回抽樣），不是 Mini-Batch K-Means。spec 的「Bias 軟啟動」步驟已移除。
 
 ### 2.8 成長觸發（Growth Triggers）
 
@@ -181,7 +196,7 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 | `inner_residual` | — | `true` | `true, false` | §2.3 |
 | `residual_scale_mode` / `residual_lambda` | `γ_t` / `λ` | `inv_sqrt_c` / `1.0` | `inv_sqrt_c, none, learnable` | §2.3 |
 | `n_shared_neurons` | `M` | `0` | `0, 32, 64` | 共享密集專家寬度，未使用 |
-| `bank_bias_mode` | `β` | `learnable` | `learnable, none` | 各 Bank 的可學習分數偏置 |
+| `bank_bias_mode` | `β` | `learnable` | `learnable, none` | **基底池** Bank 的可學習分數偏置；成長 Bank 不使用 |
 | `use_homogeneous_batching` | — | `true` | `true, false` | §2.6 |
 | `use_activation_checkpointing` | — | `false` | — | 單層掛載不需要；多層或大 batch 才開 |
 
@@ -189,11 +204,11 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 
 | 變數 | 符號 | 現行預設 | 規格原定範圍 | 說明 |
 |---|---|---|---|---|
-| `max_total_experts` | `N_max` | `65536` | `16384, 32768, 65536` | 單層專家數硬上限；超過須 `allow_large_memory: true` |
+| `max_total_experts` | `N_max` | `65536` | `16384, 32768, 65536` | 單層專家數硬上限（基底池與成長 Bank 合計）；超過須 `allow_large_memory: true` |
 | `max_banks` | `B_max` | `12` | `8, 12` | Bank 數上限 |
 | `new_bank_key_init` | — | `query_kmeans` | `query_kmeans, query_sample, random` | §2.7 第 1 步 |
 | `new_bank_v_init` | — | `zero` | `zero, small_normal` | §2.7 第 2 步 |
-| `init_bias_margin` | `δ_β` | `0.1` | `0.0, 0.1, 0.25` | **現行實作的方向是「低於」門檻**（§2.7 差異） |
+| `grown_bank_top_k` | `k_g` | `None`（= `top_k_per_step`） | — | 每個成長 Bank 每步每 head 取的 slot 數；新增，v2 spec 沒有 |
 | `base_bank_freeze_on_grow` | — | `true` | `true, false` | §2.7 第 4 步 |
 | *（未移植）* `growth_policy`、`growth_tile_side`、`grow_every_n_batches`、`surprise_quantile`、`conflict_threshold` | — | — | 見 §2.8 | 僅存在於 dynamicn repo |
 
@@ -301,13 +316,17 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 
 ## 6. 已知問題與風險（依優先序）
 
-**P1 — `add_bank` 的偏置校準讓新 Bank 永遠選不進 Top-k（已驗證，階段 4 阻礙）**
+**P1 — `add_bank` 的新 Bank 永遠選不進 Top-k（已修，改為加法式）**
 
-- 機制：分數偏置的 worst-case 下限（§2.7）保證校準批次的每個位置新 Bank 都排不進前 k；沒被選中的專家不會收到梯度，`bank_bias` 也沒有梯度（選取本身不可微），所以新 Bank **永遠不會被訓練**。
-- 驗證（CPU，合成高斯資料，d=64、`[16]` 加 `[8]`、C=2，3 個 seed）：新 Bank 在新資料與舊資料上被選中的比例，**無校準為 0.14–0.33、0.21–0.28；經任何校準後為 0.000**（校準用新資料、舊資料、或「子鍵用新資料、偏置用舊資料」皆如此，後者偶有 0.001）。
-- 根因是一個取捨：softmax 在選中的 k 個專家間共享歸一化，所以新 Bank 即使 `w_up=0`（自身輸出為零）只要搶到名額，就會改變其他名額的權重 → 舊輸入輸出改變。要「掛載零衝擊」就得壓住新 Bank，要「可訓練」就得讓它搶得到名額，兩者目前互斥。
-- 候選解（**皆未實測**）：(a) 新 Bank 用獨立的 softmax 與獨立的權重，與基底分開歸一化，這樣 `w_up=0` 就真的不影響舊輸出，路由可以不受限制；(b) 不要求逐位元恆等，改為容許小誤差並限制新 Bank 在舊資料上的路由佔比；(c) 偏置校準只用舊資料並放寬為分位數而非 worst-case。合成隨機資料無法區分 (c) 是否有效，需真實資料。
-- 為何現有測試沒抓到：`test_add_bank_identity` 只驗證「對舊輸入輸出不變」，沒有驗證「新 Bank 能被選中」。
+- 原缺陷：偏置校準的 worst-case 下限讓新 Bank 在校準批次的每個位置都排不進前 k；沒被選中的專家沒有梯度，偏置也沒有，所以新 Bank 永遠不會被訓練。驗證（CPU，合成高斯資料，3 個 seed）：新 Bank 被選中的比例，無校準為 0.14–0.33，經任何校準後為 0.000。
+- 根因：softmax 在選中的專家間共享歸一化，「掛載零衝擊」與「新 Bank 可被選中」在競爭式設計下互斥。
+- 修法：成長 Bank 改為加法式（§2.7）。新增單元測試：任何校準方式下掛載都逐位元恆等、成長 Bank 每個 token 都被選中且編號在範圍內、成長 Bank 的 `w_up` 有梯度而凍結的基底池沒有、`grown_bank_top_k` 覆寫。
+- 為何原本的測試沒抓到：舊的恆等測試只驗證「舊輸入輸出不變」，沒有驗證「新 Bank 能被選中」。
+- **仍未驗證**：在真實資料上，用新事實訓練成長 Bank 是否真的學得進去（取決於 P3）。
+
+**P1b — 加法式成長 Bank 沒有路由隔離（新風險，階段 4 的核心）**
+
+成長 Bank 對每個 token 都會輸出（權重在自己的 k 個 slot 間歸一化，與輸入是否相關無關）。訓練後它對舊任務輸入也會有貢獻。H4 要的「遺忘低」現在只能靠：基底池與骨幹凍結，以及成長 Bank 學到的輸出在舊輸入上自然較小。**必須在階段 4 用舊任務回測量測**；若遺忘高，候選對策（皆未實作）是讓成長 Bank 的輸出乘上一個由路由分數決定的有界閘門（例如 `sigmoid(top1 分數 − θ)`，θ 用舊資料校準），這需要處理新子鍵 K-Means 播種後分數尺度遠大於基底池的問題。
 
 **P2 — `growth_controller` 與 Stage 4 編排尚未移植**：只存在於 dynamicn repo（含簡化，§2.8）。
 
@@ -387,7 +406,7 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 - 遺忘要比同學習量；要事先訂定規則，看了結果再調門檻等於沒有門檻。
 - NQ 雜訊大，遺忘結論要附配對區間，並以低雜訊的 GSM8K NLL 為主。
 - `stop%` 只證明答案有結束，不證明答案正確或長度；速度數字必須綁模型狀態。
-- 單元測試要覆蓋「想要的行為」而不只是「不要壞的行為」：`add_bank` 的恆等測試通過，卻漏掉了「新 Bank 不可訓練」。
+- 單元測試要覆蓋「想要的行為」而不只是「不要壞的行為」：`add_bank` 的恆等測試通過，卻漏掉了「新 Bank 不可訓練」（P1，已補測試）。
 
 ---
 
@@ -411,7 +430,7 @@ full_ft      : update_lr_full_ft     = 3.0e-7, 1.0e-6   （補信賴區間，tag
 | `backbone_ft` 與 `full_ft` 同學習率相近 | 分支對 full FT 沒貢獻 | 結論乾淨：full FT 成績全來自骨幹 |
 | `backbone_ft` 明顯較差 | 分支有貢獻 | 看是增益或遺忘的差異 |
 
-**之後**：修 P1 → 移植 `growth_controller` → 重新設計階段 4 的比較與贏的標準（P9）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
+**之後**：移植 `growth_controller`（P2）→ 重新設計階段 4 的比較與贏的標準（P9），並把 P1b 的舊任務遺忘量測列為第一個指標 → 升 spec 至 v3.2（閘門改寫為基準建立）。
 
 ---
 
@@ -428,8 +447,8 @@ full_ft      : update_lr_full_ft     = 3.0e-7, 1.0e-6   （補信賴區間，tag
 | `src/config.py` | `Config`、型別轉換、合法性斷言 |
 | `src/backbone.py` | 載入骨幹；dry-run 用隨機小 Qwen2 與 byte tokenizer |
 | `src/parallel_mount.py` | 並聯掛載、凍結骨幹、分支開關與存取 |
-| `src/dynamic_bank_pool.py` | `ExpertBank`、`DynamicCoEPEERLayer`、精確全域 Top-k、`add_bank` |
-| `src/bank_initializer.py` | `add_bank` 的冷啟動（播種、歸零、偏置校準） |
+| `src/dynamic_bank_pool.py` | `ExpertBank`、`DynamicCoEPEERLayer`（基底池全域 Top-k + 加法式成長 Bank）、`add_bank` |
+| `src/bank_initializer.py` | `add_bank` 的冷啟動（子鍵播種、`w_up` 歸零） |
 | `src/routing_utils.py` | 因果視窗、query norm |
 | `src/data.py` | 固定資料協定、sha256 驗證、LM 批次串流、提示格式 |
 | `src/evaluate.py` | QA F1、GSM8K NLL、背景 loss、路由計數與集中度、配對 bootstrap |
@@ -442,13 +461,13 @@ full_ft      : update_lr_full_ft     = 3.0e-7, 1.0e-6   （補信賴區間，tag
 | `scripts/continual_update.py` | 階段 3：以一種方法寫入事實流 |
 | `scripts/compare_stage3.py` | 階段 3 彙總、healthy branch、同增益內插 |
 | `scripts/diagnose_sparse.py` | sparse 診斷（慎用，見 P7） |
-| `tests/` | 44 個單元測試 |
+| `tests/` | 48 個單元測試 |
 | `run.sh` | 啟動器（設 `USE_TF=0`、`PYTHONUNBUFFERED=1`） |
 
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 44 passed
+./run.sh -m pytest -q tests                                  # 應為 48 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
