@@ -5,6 +5,11 @@ Forgetting is only comparable between methods that learned the same amount,
 and gain is not monotone in the learning rate (past a point the model breaks
 faster than it learns). So the gate does this, per method:
 
+  0. keep only runs at the protocol's steps-per-batch (--steps; default: the
+     most common value among the runs) and
+     one run per learning rate (the most recent record; a rerun replaces the
+     original). Runs on the steps axis are listed in the table, marked `x`,
+     and never enter the comparison;
   1. take the runs at or below the learning rate that reached the peak final
      gain (the "healthy branch"; no forgetting threshold is used to pick them);
   2. sort them by gain and linearly interpolate NQ drop % at each target gain,
@@ -39,6 +44,17 @@ LR_KEY = {
 }
 
 Point = Tuple[float, float, float]  # (lr, gain, nq_drop_pct)
+
+
+def comparable_runs(runs: List[dict], steps: int) -> List[dict]:
+    """One run per (method, lr) at `steps` updates per batch: the latest
+    record wins, so a rerun (e.g. tag `-ci`) replaces the run it repeats."""
+    keep: Dict[Tuple[str, float], dict] = {}
+    for r in sorted(runs, key=lambda r: r.get("_order", 0)):
+        if int(r["config"].get("update_steps_per_batch", steps)) != steps:
+            continue
+        keep[(r["method"], float(r["config"][LR_KEY[r["method"]]]))] = r
+    return list(keep.values())
 
 
 def healthy_branch(points: List[Point]) -> List[Point]:
@@ -80,10 +96,11 @@ def matched_gain_gate(by_method: Dict[str, List[Point]], targets: List[float]) -
 def load_runs(path: Path) -> Dict[str, dict]:
     latest: Dict[str, dict] = {}
     with open(path, "r", encoding="utf-8") as f:
-        for raw in f:
+        for order, raw in enumerate(f):
             if raw.strip():
                 rec = json.loads(raw)
                 if rec.get("stage") == "stage3_continual":
+                    rec["_order"] = order  # file position = recency
                     latest[rec["run_id"]] = rec
     return latest
 
@@ -92,6 +109,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--targets", default="3,10,20", help="target new-fact F1 gains for the matched comparison")
+    p.add_argument("--steps", type=int, default=None,
+                   help="update steps per batch of the runs to compare (default: the most common value)")
     args = p.parse_args()
     path = ROOT / "results" / ("dry_run.jsonl" if args.dry_run else "runs.jsonl")
     if not path.exists():
@@ -108,6 +127,10 @@ def main() -> int:
     )
     by_method: Dict[str, List[Point]] = {}
     by_method_nll: Dict[str, List[Point]] = {}
+    if args.steps is None:
+        seen = [int(r["config"].get("update_steps_per_batch", 4)) for r in latest.values()]
+        args.steps = max(sorted(set(seen)), key=seen.count)
+    compared = {r["run_id"] for r in comparable_runs(list(latest.values()), args.steps)}
     for run_id, r in sorted(latest.items(), key=lambda kv: (kv[1]["method"], kv[1]["config"].get(LR_KEY[kv[1]["method"]], 0))):
         b, fin = r["before"], r["final"]
         lr = float(r["config"][LR_KEY[r["method"]]])
@@ -122,7 +145,7 @@ def main() -> int:
             ci_txt = "n/a"
         d_nll = fin["gsm8k_nll"] - b["gsm8k"]["nll"]
         print(
-            f"{run_id:32s} {r['method']:13s} {lr:8.1e} {r['trainable_params'] / 1e6:9.2f} "
+            f"{run_id + ('' if run_id in compared else ' x'):32s} {r['method']:13s} {lr:8.1e} {r['trainable_params'] / 1e6:9.2f} "
             f"{b['triviaqa_new']['f1']:6.2f}->{fin['new_f1']:6.2f} {fin['new_f1_gain']:+7.2f} "
             f"{b['nq']['f1']:6.2f}->{fin['nq_f1']:6.2f} "
             f"{(f'{drop:.1f}' if drop is not None else 'n/a'):>8s} {ci_txt:>22s} "
@@ -130,12 +153,15 @@ def main() -> int:
             f"{(f'{stop:.0f}' if stop is not None else 'n/a'):>6s} "
             f"{(f'{tok:.1f}' if tok is not None else 'n/a'):>5s}"
         )
+        if run_id not in compared:
+            continue
         if drop is not None:
             by_method.setdefault(r["method"], []).append((lr, fin["new_f1_gain"], drop))
         by_method_nll.setdefault(r["method"], []).append((lr, fin["new_f1_gain"], d_nll))
 
     targets = [float(x) for x in args.targets.split(",")]
     res = matched_gain_gate(by_method, targets)
+    print(f"  (x = not compared: steps per batch != {args.steps}, or superseded by a later run at the same lr)")
     print("\nhealthy branch per method (runs at or below the peak-gain lr):")
     for m in SHOWN:
         pts = healthy_branch(by_method.get(m, []))

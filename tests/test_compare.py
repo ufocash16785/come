@@ -65,3 +65,22 @@ def test_nll_increase_interpolation_with_first_sweep_numbers():
     ft = [(3e-7, 8.69, 0.7157 - 0.7334), (5e-7, 14.35, 0.7189 - 0.7334), (1e-6, 23.80, 0.7361 - 0.7334)]
     assert interpolate_drop(healthy_branch(ft), 3.0) is None
     assert interpolate_drop(healthy_branch(ft), 10.0) == pytest.approx(-0.0177 + (10 - 8.69) / (14.35 - 8.69) * (0.7189 - 0.7157), abs=1e-4)
+
+
+def test_comparable_runs_drops_the_steps_axis_and_superseded_reruns():
+    from compare_stage3 import comparable_runs
+
+    def run(run_id, lr, order, steps=4, method="lora"):
+        key = {"lora": "update_lr_lora", "full_ft": "update_lr_full_ft"}[method]
+        return {"run_id": run_id, "method": method, "_order": order,
+                "config": {key: lr, "update_steps_per_batch": steps}}
+
+    runs = [
+        run("lora", 1e-4, 0),
+        run("lora_steps16", 1e-4, 1, steps=16),  # the destroyed run must not be "healthy"
+        run("lora_steps8", 1e-4, 2, steps=8),
+        run("ft", 3e-7, 3, method="full_ft"),
+        run("ft-ci", 3e-7, 4, method="full_ft"),  # rerun replaces the original
+    ]
+    assert sorted(r["run_id"] for r in comparable_runs(runs, 4)) == ["ft-ci", "lora"]
+    assert [r["run_id"] for r in comparable_runs(runs, 16)] == ["lora_steps16"]
