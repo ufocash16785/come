@@ -254,3 +254,19 @@ def test_sparse_adam_leaves_old_slots_alone_in_a_later_batch():
             assert set(rows.tolist()) <= set(slots[layer_idx].tolist()), f"{name}: unselected slot moved"
         selected.append(slots)
     assert any(s.numel() > 0 for s in selected[0].values())
+
+
+def test_write_fewshot_batches_match_the_eval_prompt_and_label_only_the_answer():
+    from data import build_qa_prompt
+
+    cfg, model, tok, device, mounted = _setup()
+    shots = [{"question": "what is two plus two?", "answers": ["four"]}]
+    bare = make_fact_batch(tok, FACTS[:1], device)
+    ctx = make_fact_batch(tok, FACTS[:1], device, shots)
+    prompt = tok.encode(build_qa_prompt(shots, FACTS[0]["question"]))
+    n = int(ctx["attention_mask"][0].sum())
+    assert ctx["input_ids"][0, : len(prompt)].tolist() == prompt  # eval prompt first
+    assert (ctx["labels"][0, : len(prompt)] == -100).all()  # prompt (shots included) is never scored
+    answer_bare = bare["labels"][0][bare["labels"][0] != -100].tolist()
+    answer_ctx = ctx["labels"][0][ctx["labels"][0] != -100].tolist()
+    assert answer_bare == answer_ctx and len(answer_ctx) == n - len(prompt)

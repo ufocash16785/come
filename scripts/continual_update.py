@@ -167,6 +167,7 @@ def main() -> int:
     print(f"[stage3:{args.method}] trainable params={n_trainable / 1e6:.2f}M")
 
     facts = protocol["triviaqa_new"]
+    write_shots = protocol["fewshot"][: cfg.n_fewshot] if cfg.write_fewshot else None
     touched = {idx: torch.zeros(w.memory.total_experts, dtype=torch.bool) for idx, w in mounted.items()}
     curve, next_eval, t0 = [], cfg.eval_every_facts, time.time()
 
@@ -250,7 +251,7 @@ def main() -> int:
         return point
 
     for start in range(0, len(facts), cfg.fact_batch_size):
-        batch = make_fact_batch(tok, facts[start : start + cfg.fact_batch_size], device)
+        batch = make_fact_batch(tok, facts[start : start + cfg.fact_batch_size], device, write_shots)
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}

@@ -13,7 +13,7 @@ batches in the same order.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from backbone import TokenizerAdapter
 from config import Config
+from data import build_qa_prompt
 from parallel_mount import ParallelMemoryFFN, decoder_layers
 
 UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft", "sparse_adam")
@@ -39,17 +40,25 @@ SPARSE_METHODS = ("sparse_memory", "sparse_adam")
 
 # ---------- fact batches ----------
 
-def encode_fact(tok: TokenizerAdapter, fact: dict) -> Tuple[List[int], int]:
+def encode_fact(tok: TokenizerAdapter, fact: dict, fewshot: Optional[List[dict]] = None) -> Tuple[List[int], int]:
     """`Q: ...\\nA: answer\\n` -- the same surface form the QA eval prompt
-    ends with. Returns (token ids, number of prompt tokens)."""
-    prompt = tok.encode(f"Q: {fact['question'].strip()}\nA:")
+    ends with. With `fewshot`, the prompt is the full few-shot evaluation
+    prompt (cfg.write_fewshot), so the branch is written in the context it
+    will be read in; the loss still covers the answer tokens only.
+    Returns (token ids, number of prompt tokens)."""
+    if fewshot is not None:
+        prompt = tok.encode(build_qa_prompt(fewshot, fact["question"]))
+    else:
+        prompt = tok.encode(f"Q: {fact['question'].strip()}\nA:")
     answer = tok.encode(f" {fact['answers'][0].strip()}\n")
     return prompt + answer, len(prompt)
 
 
-def make_fact_batch(tok: TokenizerAdapter, facts: List[dict], device) -> Dict[str, torch.Tensor]:
+def make_fact_batch(
+    tok: TokenizerAdapter, facts: List[dict], device, fewshot: Optional[List[dict]] = None
+) -> Dict[str, torch.Tensor]:
     """Right-padded batch; the loss covers answer tokens only."""
-    enc = [encode_fact(tok, f) for f in facts]
+    enc = [encode_fact(tok, f, fewshot) for f in facts]
     width = max(len(ids) for ids, _ in enc)
     ids = torch.full((len(enc), width), tok.pad_token_id, dtype=torch.long)
     mask = torch.zeros((len(enc), width), dtype=torch.long)

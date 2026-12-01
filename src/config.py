@@ -108,6 +108,8 @@ class Config:
     #   stream:     slot access over the fact batches themselves, so slots that every
     #               fact (and the Q:/A: template) uses get idf ~ 0 and are never written
     update_lr_sparse_adam: float = 3e-3
+    # write the stream facts inside the 5-shot evaluation prompt instead of the bare `Q: ..\nA:` form
+    write_fewshot: bool = False
     sparse_df_source: str = "background"
     tfidf_background_batches: int = 200
     eval_every_facts: int = 250
