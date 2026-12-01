@@ -1,0 +1,21 @@
+# Ablation: same active-neuron budget, C=2 chain (top-k per step = 4).
+run_id: qwen05b_c2
+backbone_name: Qwen/Qwen2.5-0.5B
+backbone_dtype: bfloat16
+mount_layer_indices: [12]
+
+bank_grid_sides: [256]
+chain_depth: 2
+n_retrieval_heads: 4
+total_active_neurons: 32
+query_dim: 256
+query_norm_type: batchnorm
+
+seq_len: 512
+micro_batch_size: 8
+grad_accum_steps: 2
+warmup_steps: 3000
+warmup_lr: 1.0e-3
+log_interval: 200
+val_batches: 16
+eval_batch_size: 16

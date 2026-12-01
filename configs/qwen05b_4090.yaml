@@ -1,0 +1,22 @@
+# CoME v3 default: Qwen2.5-0.5B on a single RTX 4090 (spec/come_spec_v3.md §3).
+# Faithful "static sparse memory" base setting: one Bank, C=1.
+run_id: qwen05b_base
+backbone_name: Qwen/Qwen2.5-0.5B
+backbone_dtype: bfloat16
+mount_layer_indices: [12]
+
+bank_grid_sides: [256]        # 65536 slots
+chain_depth: 1
+n_retrieval_heads: 4
+total_active_neurons: 32      # top-k per step = 32 / (C*h) = 8
+query_dim: 256
+query_norm_type: batchnorm
+
+seq_len: 512
+micro_batch_size: 8
+grad_accum_steps: 2
+warmup_steps: 3000
+warmup_lr: 1.0e-3
+log_interval: 200
+val_batches: 16
+eval_batch_size: 16

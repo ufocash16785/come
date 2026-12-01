@@ -1,0 +1,82 @@
+# CoME — Chain of Micro Experts
+
+在凍結的預訓練模型（預設 Qwen2.5-0.5B）上**並聯掛載**一個零初始化的動態 PEER 記憶層，
+用固定的公開資料協定（TriviaQA 新知識流 → NaturalQuestions / GSM8K 遺忘回測）
+研究持續學習時的「學得進去」與「不忘記」之間的取捨。
+
+完整設計見 [spec/come_spec_v3.md](spec/come_spec_v3.md)。本 repo 目前實作到階段 2。
+
+## 與前兩個 repo 的關係
+
+| repo | 內容 | 狀態 |
+|---|---|---|
+| coepeer | v1：從頭訓練 GPT-lite + 固定 PEER 網格 | Stage 0 結果無資訊量，停用 |
+| dynamicn | v2：動態平方和 Bank pool | 架構元件沿用到本 repo |
+| **come** | v3：預訓練骨幹 + 並聯掛載 + 固定資料協定 | 進行中 |
+
+## 目錄
+
+```
+spec/come_spec_v3.md          實驗規格
+configs/
+  qwen05b_4090.yaml           預設：單 Bank、C=1（靜態 sparse memory 基礎設定）
+  qwen05b_4090_c2.yaml        消融：C=2 鏈
+  qwen15b_4090.yaml           階段 1 過不了 NQ 門檻時的備用骨幹
+src/
+  config.py                   Config 與合法性檢查（4090 專家數上限）
+  backbone.py                 載入骨幹；dry-run 用隨機小 Qwen2 + byte tokenizer
+  parallel_mount.py           並聯掛載、凍結骨幹、分支開關與存取
+  dynamic_bank_pool.py        動態 Bank 與精確 Global Top-k（沿用 dynamicn）
+  bank_initializer.py         add_bank 冷啟動（沿用 dynamicn，階段 4 使用）
+  routing_utils.py            causal window、query norm
+  data.py                     固定資料協定的讀取、sha256 驗證、LM batch 串流
+  evaluate.py                 QA F1、GSM8K NLL、背景 LM loss、slot 使用率
+  runlog.py                   CLI 與結果寫入
+scripts/
+  prepare_data.py             一次性凍結資料到 data/*.jsonl + manifest.json
+  eval_baseline.py            階段 1：原模型基準
+  mount_and_warmup.py         階段 2：掛載恆等驗證 + 基底 Bank 暖身
+tests/                        16 個單元測試
+```
+
+## 使用方式
+
+```bash
+pip install -r requirements.txt
+pytest -q tests
+
+# 不下載任何東西，CPU 幾秒內跑完整條路徑
+python scripts/eval_baseline.py --dry-run
+python scripts/mount_and_warmup.py --dry-run
+
+# 正式流程（4090）
+python scripts/prepare_data.py                 # 只跑一次，凍結資料
+python scripts/eval_baseline.py                # 階段 1
+python scripts/mount_and_warmup.py             # 階段 2
+python scripts/mount_and_warmup.py --config configs/qwen05b_4090_c2.yaml
+```
+
+任何欄位都可用 `--override key=value` 覆寫。正式結果寫入 `results/runs.jsonl`，
+dry-run 只寫 `results/dry_run.jsonl`。腳本在門檻未過時以 exit code 2 結束。
+
+## 階段門檻
+
+| 階段 | 過關條件 |
+|---|---|
+| 1 基準 | NQ F1 ≥ 5，否則改用 `qwen15b_4090.yaml` |
+| 2a 掛載 | logits 最大差為 0，三項指標與原模型相同 |
+| 2b 暖身 | 背景 val loss 不高於基準、slot 使用率 ≥ 50%、NQ F1 下降 ≤ 1 點 |
+
+## 目前的驗證範圍
+
+- 已驗證：16 個單元測試；三份 config 與數種消融組合的 dry-run；掛載恆等、
+  checkpoint 往返、關閉分支後還原骨幹、專家數上限防護、資料雜湊防竄改。
+- **尚未驗證**：真實 Qwen 權重的載入、`prepare_data.py` 對 HF Hub 的下載
+  （資料集 id 與欄位名稱未實測）、任何 GPU 訓練。dry-run 的骨幹是隨機權重，
+  其數值沒有意義，只代表程式路徑可執行。
+
+## 尚未實作
+
+階段 3（full FT / LoRA / 靜態 sparse memory 三個 baseline）、階段 4（動態 Bank 對決）、
+階段 5（消融）。`add_bank` 與冷啟動邏輯已隨 `dynamic_bank_pool.py` 帶入並有測試，
+但還沒有接上新知識寫入流程。
