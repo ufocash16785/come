@@ -11,6 +11,7 @@ bf16 backbone never forces bf16 parameter updates on the memory.
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, List
 
 import torch
@@ -90,14 +91,43 @@ def set_memory_enabled(mounted: Dict[int, ParallelMemoryFFN], enabled: bool) -> 
 def memory_state_dict(mounted: Dict[int, ParallelMemoryFFN]) -> Dict[str, Dict[str, torch.Tensor]]:
     """Only the branch weights -- the frozen backbone is never re-saved.
     Tensors are cloned so the snapshot does not alias the live parameters."""
-    return {
-        str(idx): {k: v.detach().clone() for k, v in w.memory.state_dict().items()}
-        for idx, w in mounted.items()
-    }
+    out = {}
+    for idx, w in mounted.items():
+        layer_state = {k: v.detach().clone() for k, v in w.memory.state_dict().items()}
+        # which banks are the competing base pool; the rest are additive grown banks
+        layer_state[N_BASE_KEY] = torch.tensor(w.memory.n_base)
+        out[str(idx)] = layer_state
+    return out
+
+
+N_BASE_KEY = "__n_base__"
 
 
 def load_memory_state_dict(
     mounted: Dict[int, ParallelMemoryFFN], state: Dict[str, Dict[str, torch.Tensor]]
 ) -> None:
+    """Load branch weights, rebuilding any grown banks the snapshot holds.
+
+    Grown banks are not in `cfg.bank_grid_sides`, so a freshly mounted layer
+    lacks them; they are re-created here (side inferred from the tensor
+    shape) as additive banks before the weights are loaded. A snapshot whose
+    base-pool size differs from the layer's is refused: listing a grown
+    bank's side in `bank_grid_sides` would silently turn it into a competing
+    base bank and compute a different function. `requires_grad` flags are
+    not part of a snapshot -- re-apply freezing after loading."""
     for idx, w in mounted.items():
-        w.memory.load_state_dict(state[str(idx)])
+        layer_state = dict(state[str(idx)])
+        mem = w.memory
+        n_base = layer_state.pop(N_BASE_KEY, None)  # absent in snapshots older than grown banks
+        if n_base is not None and int(n_base) != mem.n_base:
+            raise ValueError(
+                f"layer {idx}: snapshot has a base pool of {int(n_base)} bank(s) but the layer was built "
+                f"with {mem.n_base} (cfg.bank_grid_sides); grown banks must not be listed in bank_grid_sides"
+            )
+        n_banks = 1 + max(int(k.split(".")[1]) for k in layer_state if k.startswith("banks."))
+        for b in range(len(mem.banks), n_banks):
+            n_slots = layer_state[f"banks.{b}.w_down.weight"].shape[0]
+            side = math.isqrt(n_slots)
+            assert side * side == n_slots, f"layer {idx} bank {b}: {n_slots} slots is not a square"
+            mem.append_grown_bank(side)
+        mem.load_state_dict(layer_state)

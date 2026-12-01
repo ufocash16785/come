@@ -119,3 +119,60 @@ def test_forward_delta_matches_forward_for_both_residual_modes():
         x = torch.randn(2, 5, 64)
         with torch.no_grad():
             assert torch.allclose(layer(x), x + layer.forward_delta(x), atol=1e-6)
+
+
+# ---- snapshots that contain grown banks (handover P10) ----
+
+def _grow_and_train_a_little(mounted, ids_shape=(2, 24)):
+    torch.manual_seed(5)
+    for w in mounted.values():
+        w.memory.add_bank(m_new=8, calib_inputs=torch.randn(*ids_shape, 64), v_init="zero")
+        torch.nn.init.normal_(w.memory.banks[-1].w_up.weight, std=0.05)  # stand-in for training
+
+
+def test_snapshot_with_grown_banks_restores_into_a_fresh_mount():
+    cfg, model, ids = _setup()
+    mounted = mount_memory(model, cfg)
+    for w in mounted.values():
+        w.memory.eval()
+        torch.nn.init.normal_(w.memory.banks[0].w_up.weight, std=0.05)
+    _grow_and_train_a_little(mounted)
+    with torch.no_grad():
+        want = model(input_ids=ids).logits
+    state = memory_state_dict(mounted)
+
+    cfg2, model2, _ = _setup()  # same seed -> same backbone, branch has no grown banks yet
+    mounted2 = mount_memory(model2, cfg2)
+    for w in mounted2.values():
+        w.memory.eval()
+    assert all(w.memory.grown_sides == [] for w in mounted2.values())
+    load_memory_state_dict(mounted2, state)
+    assert all(w.memory.grown_sides == [8] and w.memory.n_base == 1 for w in mounted2.values())
+    with torch.no_grad():
+        assert torch.equal(model2(input_ids=ids).logits, want)
+    load_memory_state_dict(mounted2, state)  # loading again must not append the bank twice
+    assert all(len(w.memory.banks) == 2 for w in mounted2.values())
+
+
+def test_snapshot_refuses_a_layer_that_lists_the_grown_bank_as_base_pool():
+    import pytest
+
+    cfg, model, ids = _setup()
+    mounted = mount_memory(model, cfg)
+    _grow_and_train_a_little(mounted)
+    state = memory_state_dict(mounted)
+
+    # the tempting mistake: put the grown side into bank_grid_sides. bank_bias_mode="none"
+    # makes the tensors line up exactly, so only the recorded base-pool size can catch it.
+    cfg_bad, model_bad, _ = _setup(bank_grid_sides=[16, 8], bank_bias_mode="none")
+    mounted_bad = mount_memory(model_bad, cfg_bad)
+    with pytest.raises(ValueError, match="base pool"):
+        load_memory_state_dict(mounted_bad, state)
+
+
+def test_old_snapshots_without_the_base_pool_marker_still_load():
+    cfg, model, ids = _setup()
+    mounted = mount_memory(model, cfg)
+    state = memory_state_dict(mounted)
+    legacy = {idx: {k: v for k, v in s.items() if not k.startswith("__")} for idx, s in state.items()}
+    load_memory_state_dict(mounted, legacy)

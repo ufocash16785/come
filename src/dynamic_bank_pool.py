@@ -370,6 +370,27 @@ class DynamicCoEPEERLayer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.forward_delta(x)
 
+    def _make_grown_bank(self, side: int) -> ExpertBank:
+        ref = self.banks[0].w_down.weight
+        return ExpertBank(
+            side=side,
+            d_model=self.d_model,
+            chain_depth=self.C,
+            n_heads=self.h,
+            query_dim=self.query_dim,
+            bank_bias_mode="none",  # grown banks do not compete, so there is no score scale to calibrate
+        ).to(device=ref.device, dtype=ref.dtype)
+
+    def append_grown_bank(self, side: int) -> int:
+        """Append an *unseeded* grown bank -- only for rebuilding a layer's
+        structure before loading saved weights. Use `add_bank` to grow."""
+        self.banks.append(self._make_grown_bank(side))
+        return len(self.banks) - 1
+
+    @property
+    def grown_sides(self) -> List[int]:
+        return [b.side for b in self.banks[self.n_base :]]
+
     @torch.no_grad()
     def add_bank(
         self,
@@ -389,15 +410,7 @@ class DynamicCoEPEERLayer(nn.Module):
         v_init = v_init or self.cfg.new_bank_v_init
         freeze_existing = self.cfg.base_bank_freeze_on_grow if freeze_existing is None else freeze_existing
 
-        ref = self.banks[0].w_down.weight
-        new_bank = ExpertBank(
-            side=m_new,
-            d_model=self.d_model,
-            chain_depth=self.C,
-            n_heads=self.h,
-            query_dim=self.query_dim,
-            bank_bias_mode="none",  # grown banks do not compete, so there is no score scale to calibrate
-        ).to(device=ref.device, dtype=ref.dtype)
+        new_bank = self._make_grown_bank(m_new)
 
         seed_new_bank(
             layer=self,
