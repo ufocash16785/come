@@ -18,4 +18,4 @@ warmup_steps: 3000
 warmup_lr: 1.0e-3
 log_interval: 200
 val_batches: 16
-eval_batch_size: 16
+eval_batch_size: 64

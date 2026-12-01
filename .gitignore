@@ -7,3 +7,4 @@ results/*.jsonl
 data/*.jsonl
 checkpoints/
 logs/
+results/before_cache_*.json

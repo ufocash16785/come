@@ -126,7 +126,10 @@ A: {答案}
 `，與評測提示的結尾同形；loss 只算答案 token。
 - **每批**：`fact_batch_size` 筆事實、`update_steps_per_batch` 步（預設 8 筆、4 步）。
 - **評測**：每 `eval_every_facts` 筆事實量一次新知識 F1（`triviaqa_new`）、NQ F1、GSM8K NLL，
-  以及沒寫入過的 `triviaqa_probe` F1 當對照。
+  以及沒寫入過的 `triviaqa_probe` F1 當對照。寫入前與最終點用完整資料集；中途點每個資料集取前
+  `eval_limit_intermediate` 筆（預設 200），並與同一子集的寫入前數字比較。
+- **學習量的基準不是 0**：模型在寫入前對 `triviaqa_new` 已有約 25 的 F1（0.5B、fp32 實測 24.94）。
+  學習量一律以相對寫入前的增益（`new_f1_gain`）報告。
 
 | 方法 | 可訓練參數 | 優化器 | 預設學習率 |
 |---|---|---|---|

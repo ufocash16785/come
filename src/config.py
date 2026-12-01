@@ -70,6 +70,9 @@ class Config:
     max_new_tokens: int = 16
     eval_batch_size: int = 16
     eval_limit: Optional[int] = None  # cap examples per eval set (None = all)
+    # stage 3 mid-stream points use this many examples per set; the before
+    # and final points always use the full sets (None = full everywhere)
+    eval_limit_intermediate: Optional[int] = 200
 
     # --- stage 2 warm-up ---
     seq_len: int = 512

@@ -13,6 +13,8 @@ the "before" numbers are re-measured in this script under the same dtype.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sys
 import time
@@ -33,18 +35,40 @@ from continual import (
     setup_method,
     tfidf_top_slots,
 )
-from data import TokenStream
+from data import TokenStream, sha256_file
 from evaluate import eval_all, eval_qa
 from parallel_mount import load_memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
 
-def measure(model, tok, device, protocol, cfg) -> dict:
-    m = eval_all(model, tok, device, protocol, cfg)
+def measure(model, tok, device, protocol, cfg, limit=None) -> dict:
+    t0 = time.time()
+    m = eval_all(model, tok, device, protocol, cfg, limit)
     m["triviaqa_new"] = eval_qa(
-        model, tok, device, protocol["triviaqa_new"], protocol["fewshot"][: cfg.n_fewshot], cfg
+        model, tok, device, protocol["triviaqa_new"], protocol["fewshot"][: cfg.n_fewshot], cfg, limit
     )
+    m["eval_seconds"] = round(time.time() - t0, 1)
     return m
+
+
+def before_cache_path(ckpt_path: Path, protocol, cfg) -> Path:
+    """The pre-write numbers depend only on the checkpoint, the frozen data
+    and the eval settings -- identical for every method and every lr in a
+    sweep, so they are measured once and reused."""
+    h = hashlib.sha256()
+    h.update(sha256_file(ckpt_path).encode())
+    key = {
+        "files": {k: v["sha256"] for k, v in protocol["_manifest"]["files"].items()},
+        "backbone": cfg.backbone_name,
+        "dtype": cfg.backbone_dtype,
+        "n_fewshot": cfg.n_fewshot,
+        "max_new_tokens": cfg.max_new_tokens,
+        "eval_batch_size": cfg.eval_batch_size,
+        "eval_limit": cfg.eval_limit,
+        "eval_limit_intermediate": cfg.eval_limit_intermediate,
+    }
+    h.update(json.dumps(key, sort_keys=True).encode())
+    return ROOT / "results" / f"before_cache_{h.hexdigest()[:16]}.json"
 
 
 def line(tag: str, m: dict) -> str:
@@ -58,6 +82,7 @@ def main() -> int:
     parser = base_parser(__doc__)
     parser.add_argument("--method", required=True, choices=UPDATE_METHODS)
     parser.add_argument("--init-checkpoint", default=None, help="stage 2 warm-up checkpoint")
+    parser.add_argument("--no-before-cache", action="store_true", help="re-measure the pre-write metrics")
     parser.add_argument("--tag", default=None, help="suffix for the result run_id, e.g. lr3e-5 in a sweep")
     args = parser.parse_args()
     cfg = build_config(args)
@@ -73,6 +98,8 @@ def main() -> int:
     for w in mounted.values():
         w.memory.eval()  # frozen query-norm statistics: routing of old inputs must not drift
 
+    sub = cfg.eval_limit_intermediate  # None -> every point uses the full sets
+    cache = None
     if args.dry_run:
         print("[stage3] dry-run: fresh zero branch, no warm-up checkpoint")
     else:
@@ -80,9 +107,19 @@ def main() -> int:
         assert ckpt_path.exists(), f"{ckpt_path} not found -- run scripts/mount_and_warmup.py first"
         load_memory_state_dict(mounted, torch.load(ckpt_path, map_location=device)["memory"])
         print(f"[stage3] loaded warm-up branch from {ckpt_path}")
+        cache = before_cache_path(ckpt_path, protocol, cfg)
 
-    before = measure(model, tok, device, protocol, cfg)
-    print(line(f"[stage3:{args.method}] before ", before))
+    if cache is not None and cache.exists() and not args.no_before_cache:
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        before, before_sub = cached["before"], cached["before_sub"]
+        print(f"[stage3] reusing pre-write metrics from {cache.name}")
+    else:
+        before = measure(model, tok, device, protocol, cfg)
+        before_sub = measure(model, tok, device, protocol, cfg, sub) if sub is not None else before
+        if cache is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"before": before, "before_sub": before_sub}), encoding="utf-8")
+    print(line(f"[stage3:{args.method}] before ", before) + f" ({before['eval_seconds']}s)")
 
     df, n_bg = None, 0
     if args.method == "sparse_memory":
@@ -101,13 +138,19 @@ def main() -> int:
     touched = {idx: torch.zeros(w.memory.total_experts, dtype=torch.bool) for idx, w in mounted.items()}
     curve, next_eval, t0 = [], cfg.eval_every_facts, time.time()
 
-    def record(facts_seen: int, last_loss: float) -> dict:
-        m = measure(model, tok, device, protocol, cfg)
-        nq0 = before["nq"]["f1"]
+    def record(facts_seen: int, last_loss: float, final: bool) -> dict:
+        # mid-stream points use a fixed subset and are compared against the
+        # pre-write numbers on that same subset; before/final use everything
+        limit = None if final else sub
+        ref = before if limit is None else before_sub
+        m = measure(model, tok, device, protocol, cfg, limit)
+        nq0 = ref["nq"]["f1"]
         point = {
             "facts_seen": facts_seen,
+            "full_eval": limit is None,
             "last_loss": last_loss,
             "new_f1": m["triviaqa_new"]["f1"],
+            "new_f1_gain": m["triviaqa_new"]["f1"] - ref["triviaqa_new"]["f1"],
             "nq_f1": m["nq"]["f1"],
             "nq_drop_pct": 100.0 * (nq0 - m["nq"]["f1"]) / nq0 if nq0 > 0 else None,
             "probe_f1": m["triviaqa"]["f1"],
@@ -116,7 +159,8 @@ def main() -> int:
             "metrics": m,
         }
         curve.append(point)
-        print(line(f"[stage3:{args.method}] facts={facts_seen}", m))
+        scope = "full" if limit is None else f"first {limit}/set"
+        print(line(f"[stage3:{args.method}] facts={facts_seen}", m) + f" [{scope}, {m['eval_seconds']}s]")
         return point
 
     for start in range(0, len(facts), cfg.fact_batch_size):
@@ -144,10 +188,10 @@ def main() -> int:
 
         seen = min(start + cfg.fact_batch_size, len(facts))
         if seen >= next_eval and seen < len(facts):
-            record(seen, loss_val)
+            record(seen, loss_val, final=False)
             next_eval += cfg.eval_every_facts
 
-    final = record(len(facts), loss_val)
+    final = record(len(facts), loss_val, final=True)
     slots_touched = {str(k): int(v.sum()) for k, v in touched.items()} if args.method == "sparse_memory" else None
     if slots_touched:
         print(f"[stage3:sparse_memory] distinct slots ever updated: {slots_touched}")
@@ -161,6 +205,7 @@ def main() -> int:
             "dry_run": args.dry_run,
             "trainable_params": n_trainable,
             "before": before,
+            "before_subset": before_sub if sub is not None else None,
             "final": {k: v for k, v in final.items() if k != "metrics"},
             "curve": curve,
             "slots_touched": slots_touched,

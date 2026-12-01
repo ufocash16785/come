@@ -62,17 +62,29 @@ def _pad(seqs: List[List[int]], pad_id: int, left: bool, device) -> tuple:
     return ids.to(device), mask.to(device)
 
 
-def _limit(examples: List[dict], cfg: Config) -> List[dict]:
-    return examples if cfg.eval_limit is None else examples[: cfg.eval_limit]
+def _limit(examples: List[dict], cfg: Config, limit: Optional[int] = None) -> List[dict]:
+    """First-N cap: an explicit `limit` wins over cfg.eval_limit. The frozen
+    files are already shuffled, so a prefix is a fixed random subset."""
+    cap = limit if limit is not None else cfg.eval_limit
+    return examples if cap is None else examples[:cap]
 
 
 # ---------- metrics ----------
 
 @torch.no_grad()
-def eval_qa(model, tok: TokenizerAdapter, device, examples: List[dict], fewshot: List[dict], cfg: Config) -> Dict[str, float]:
+def eval_qa(
+    model, tok: TokenizerAdapter, device, examples: List[dict], fewshot: List[dict], cfg: Config,
+    limit: Optional[int] = None,
+) -> Dict[str, float]:
     """5-shot closed-book QA, greedy decode, answer = first generated line.
-    Returns F1/EM in percent."""
-    examples = _limit(examples, cfg)
+    Returns F1/EM in percent.
+
+    Generation stops as soon as every row has emitted a newline (when the
+    tokenizer has a single-token newline). Only text before the first
+    newline was ever scored, so this changes the cost, not the metric."""
+    examples = _limit(examples, cfg, limit)
+    newline = tok.encode("\n")
+    stop_ids = [tok.eos_token_id] + (newline if len(newline) == 1 else [])
     prompts = [tok.encode(build_qa_prompt(fewshot, ex["question"]))[-MAX_PROMPT_TOKENS:] for ex in examples]
     order = sorted(range(len(examples)), key=lambda i: len(prompts[i]))
     f1_sum = em_sum = 0.0
@@ -85,6 +97,7 @@ def eval_qa(model, tok: TokenizerAdapter, device, examples: List[dict], fewshot:
             max_new_tokens=cfg.max_new_tokens,
             do_sample=False,
             pad_token_id=tok.pad_token_id,
+            eos_token_id=stop_ids,
         )
         for row, i in zip(out[:, ids.shape[1]:].tolist(), idxs):
             text = tok.decode(row).strip().split("\n")[0].strip()
@@ -96,9 +109,11 @@ def eval_qa(model, tok: TokenizerAdapter, device, examples: List[dict], fewshot:
 
 
 @torch.no_grad()
-def eval_gsm8k_nll(model, tok: TokenizerAdapter, device, examples: List[dict], cfg: Config) -> Dict[str, float]:
+def eval_gsm8k_nll(
+    model, tok: TokenizerAdapter, device, examples: List[dict], cfg: Config, limit: Optional[int] = None
+) -> Dict[str, float]:
     """Mean per-token NLL of the reference solution given the question."""
-    examples = _limit(examples, cfg)
+    examples = _limit(examples, cfg, limit)
     total_nll, total_tok = 0.0, 0
     for start in range(0, len(examples), cfg.eval_batch_size):
         seqs, n_prompt = [], []
@@ -205,11 +220,13 @@ def eval_background(
     return out
 
 
-def eval_all(model, tok, device, protocol: Dict[str, List[dict]], cfg: Config) -> Dict[str, object]:
+def eval_all(
+    model, tok, device, protocol: Dict[str, List[dict]], cfg: Config, limit: Optional[int] = None
+) -> Dict[str, object]:
     """The three fixed capability metrics (spec §2)."""
     fewshot = protocol["fewshot"][: cfg.n_fewshot]
     return {
-        "nq": eval_qa(model, tok, device, protocol["nq_heldout"], fewshot, cfg),
-        "triviaqa": eval_qa(model, tok, device, protocol["triviaqa_probe"], fewshot, cfg),
-        "gsm8k": eval_gsm8k_nll(model, tok, device, protocol["gsm8k_heldout"], cfg),
+        "nq": eval_qa(model, tok, device, protocol["nq_heldout"], fewshot, cfg, limit),
+        "triviaqa": eval_qa(model, tok, device, protocol["triviaqa_probe"], fewshot, cfg, limit),
+        "gsm8k": eval_gsm8k_nll(model, tok, device, protocol["gsm8k_heldout"], cfg, limit),
     }

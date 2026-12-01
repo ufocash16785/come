@@ -35,7 +35,7 @@ def main() -> int:
         print("no stage3_continual records yet")
         return 1
 
-    print(f"{'run_id':34s} {'method':14s} {'params(M)':>9s} {'new F1':>14s} {'NQ F1':>14s} {'NQ drop%':>9s} {'GSM8K NLL':>16s}")
+    print(f"{'run_id':34s} {'method':14s} {'params(M)':>9s} {'new F1':>14s} {'gain':>6s} {'NQ F1':>14s} {'NQ drop%':>9s} {'GSM8K NLL':>16s}")
     by_method = {}
     for run_id, r in latest.items():
         b, fin = r["before"], r["final"]
@@ -43,6 +43,7 @@ def main() -> int:
         print(
             f"{run_id:34s} {r['method']:14s} {r['trainable_params'] / 1e6:9.2f} "
             f"{b['triviaqa_new']['f1']:6.2f}->{fin['new_f1']:6.2f} "
+            f"{fin['new_f1'] - b['triviaqa_new']['f1']:+6.2f} "
             f"{b['nq']['f1']:6.2f}->{fin['nq_f1']:6.2f} "
             f"{(f'{drop:.1f}' if drop is not None else 'n/a'):>9s} "
             f"{b['gsm8k']['nll']:7.4f}->{fin['gsm8k_nll']:7.4f}"
