@@ -170,6 +170,8 @@ def main() -> int:
         new_idx = None if final else spread(min(facts_seen, len(before_pe)), sub)
         m = measure(model, tok, device, protocol, cfg, limit, new_idx)
         pe = m["triviaqa_new"].pop("per_example_f1")
+        for key in ("nq", "triviaqa"):  # keep raw samples for the written facts only
+            m[key].pop("samples", None)
         per_ex = {k: m[k].pop("per_example_f1", None) for k in ("nq", "triviaqa")}
         idx = new_idx if new_idx is not None else list(range(len(pe)))
         ref_new = mean([before_pe[i] for i in idx])
@@ -212,6 +214,9 @@ def main() -> int:
             line(f"[stage3:{args.method}] facts={facts_seen}", m)
             + f" gain={point['new_f1_gain']:+.2f} stop={point['new_stopped_pct']:.0f}% tok={point['new_gen_tokens_mean']:.1f} [{scope}, {m['eval_seconds']}s]"
         )
+        first = (m["triviaqa_new"].get("samples") or [None])[0]
+        if first is not None:
+            print(f"[stage3:{args.method}]   sample raw={first['raw']!a} ids={first['ids']}")
         if final:
             quarters = " ".join(f"{g:+.1f}" for g in point["new_f1_gain_by_stream_quarter"])
             print(f"[stage3:{args.method}] new-fact gain by stream quarter (early -> late): {quarters}")

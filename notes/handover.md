@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 51 個通過） |
+| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 53 個通過） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -242,6 +242,7 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 | `update_lr_lora` | `1e-4`（最佳點） | AdamW；`lora_rank=16`、`lora_alpha=32`、目標 `q_proj, v_proj` |
 | `update_lr_sparse` | `2.0` | SGD；`sparse_top_t=500`、`tfidf_background_batches=200` |
 | `update_lr_memory_adam` | `3e-4` | 診斷：只訓練分支，AdamW |
+| `memory_adam_scope` | `all` | `all`：分支全部參數（key 與 query 投影會動，已寫入事實的位址會漂移）；`values`：只訓練 `w_up`、`w_down` |
 | `update_lr_backbone_ft` | `1e-6` | 診斷：只訓練骨幹，分支凍結 |
 | `eval_every_facts` | `250` | 中途量測間隔 |
 
@@ -336,7 +337,15 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 
 **P2 — `growth_controller` 與 Stage 4 編排尚未移植**：只存在於 dynamicn repo（含簡化，§2.8）。
 
-**P3 — sparse 寫入失敗的原因未明**：H1（寫入規則）或 H2（掛載點／讀出路徑）。H2 的依據：分支只在第 12 層，下游 12 層從未被訓練去讀這條通道；暖身時分支對 loss 幾乎沒貢獻（3.1779 → 3.1659）。H2 是推測。已排除「讀寫 slot 不匹配」：`hit_eval` 20.2% ≈ `hit_bare` 19.9%。
+**P3 — 記憶分支寫入失敗的原因未明**：H1（寫入規則）或 H2（掛載點／讀出路徑）。
+
+- H2 的依據：分支只在第 12 層，下游 12 層從未被訓練去讀這條通道；暖身時分支對 loss 幾乎沒貢獻（3.1779 → 3.1659）。H2 是推測。
+- 已排除「讀寫 slot 不匹配」：`hit_eval` 20.2% ≈ `hit_bare` 19.9%。
+- **`memory_adam` lr 1e-4 的中途結果（4090 回報）**：已寫入事實的增益 −0.82 / −1.31 / +0.26（256 / 504 / 752 筆），在雜訊內；`tok=15.7`（上限 16）、`stop=90%`。Adam 加全分支參數也學不進去，偏向 H2，**但還不能定案**，有兩個混淆：
+  1. `memory_adam` 預設也訓練 key 與 query 投影，位址會漂移，先寫的事實之後可能查不到。要用 `memory_adam_scope=values` 排除。
+  2. 事實流裡每筆事實只有 4 步；「沒增益」分不出是存不下、存了被蓋掉、還是存了但評測提示讀不到。要用 `overfit_probe.py`（同一批 8 筆事實訓練 100 步）分辨。
+- 分支並非對輸出沒有影響：訓練後答案長度從寫入前的少數幾個 token 變成幾乎吃滿上限，卻沒有改變答案內容。原因未查，新版每個量測點會印一筆原始生成樣本與 token id。
+- 文獻線索（推論，未在本專案驗證）：ROME / MEMIT 一類的事實編輯多作用在偏前中段的 MLP 層；第 12 層在 24 層模型中屬於中後段。若 `overfit_probe` 顯示分支連一批都記不住，下一個要試的是更前面的掛載層。
 
 **P4 — 路由集中度餘裕只有 1.7 個百分點**（有效 slot 6.7% 對 5%），且兩條線相關（851 個 slot 吃掉一半存取）。換 query norm 或加 load balance 時，這是第一個要看的數字。
 
@@ -475,13 +484,14 @@ full_ft      : update_lr_full_ft     = 3.0e-7, 1.0e-6   （補信賴區間，tag
 | `scripts/continual_update.py` | 階段 3：以一種方法寫入事實流 |
 | `scripts/compare_stage3.py` | 階段 3 彙總、healthy branch、同增益內插 |
 | `scripts/diagnose_sparse.py` | sparse 診斷（慎用，見 P7） |
-| `tests/` | 51 個單元測試 |
+| `scripts/overfit_probe.py` | 單批過擬合探測：同一批事實訓練多步，看方法存不存得下、評測提示讀不讀得到 |
+| `tests/` | 53 個單元測試 |
 | `run.sh` | 啟動器（設 `USE_TF=0`、`PYTHONUNBUFFERED=1`） |
 
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 51 passed
+./run.sh -m pytest -q tests                                  # 應為 53 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt

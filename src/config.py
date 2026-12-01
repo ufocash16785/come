@@ -94,6 +94,9 @@ class Config:
     update_lr_lora: float = 1e-4
     update_lr_sparse: float = 2.0
     update_lr_memory_adam: float = 3e-4
+    # "all": every branch parameter (keys and query projection move, so the
+    # addresses of already-written facts drift); "values": only w_up / w_down
+    memory_adam_scope: str = "all"
     update_lr_backbone_ft: float = 1e-6
     lora_rank: int = 16
     lora_alpha: float = 32.0
@@ -165,6 +168,7 @@ class Config:
         assert len(self.bank_grid_sides) >= 1 and all(m >= 2 for m in self.bank_grid_sides)
         assert len(self.bank_grid_sides) <= self.max_banks
         assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
+        assert self.memory_adam_scope in {"all", "values"}
         self.init_total_experts = sum(m * m for m in self.bank_grid_sides)
         cap = self.max_total_experts if self.allow_large_memory else min(
             self.max_total_experts, MAX_EXPERTS_4090

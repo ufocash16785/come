@@ -18,6 +18,7 @@ from data import build_gsm8k_prompt, build_qa_prompt
 from parallel_mount import ParallelMemoryFFN
 
 MAX_PROMPT_TOKENS = 1024
+N_SAMPLES = 3  # raw generations kept per QA evaluation
 
 
 # ---------- SQuAD-style answer scoring ----------
@@ -92,6 +93,7 @@ def eval_qa(
     f1_each = [0.0] * len(examples)
     stopped_n = 0
     gen_tokens = 0
+    samples = {}
     for start in range(0, len(order), cfg.eval_batch_size):
         idxs = order[start : start + cfg.eval_batch_size]
         ids, mask = _pad([prompts[i] for i in idxs], tok.pad_token_id, left=True, device=device)
@@ -112,6 +114,12 @@ def eval_qa(
             # tokens actually generated: up to and including the first stop token
             gen_tokens += next((j + 1 for j, t in enumerate(row) if t in stop_ids), len(row))
             text = full_text.strip().split("\n")[0].strip()
+            if i < N_SAMPLES:
+                # raw evidence for "what is the model actually emitting": the
+                # undecoded ids matter, e.g. a merged "\n\n" token is not the
+                # single-newline stop token and lets generation run on
+                samples[i] = {"question": examples[i]["question"], "scored": text,
+                              "raw": full_text, "ids": row}
             f1, em = best_f1_em(text, examples[i]["answers"])
             f1_sum += f1
             f1_each[i] = 100.0 * f1
@@ -123,6 +131,8 @@ def eval_qa(
         "n": len(examples),
         "stopped_pct": 100.0 * stopped_n / n,
         "gen_tokens_mean": gen_tokens / n,
+        "samples": [samples[i] for i in sorted(samples)],
+        "stop_ids": stop_ids,
     }
     if per_example:
         out["per_example_f1"] = f1_each  # in the order of `examples`

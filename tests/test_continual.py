@@ -176,3 +176,22 @@ def test_backbone_ft_trains_the_backbone_and_leaves_the_branch_alone():
     n_back = sum(p.numel() for p in setup_method(model, mounted, cfg, "backbone_ft")[0])
     n_mem = sum(p.numel() for p in setup_method(model, mounted, cfg, "memory_adam")[0])
     assert n_full == n_back + n_mem
+
+
+def test_memory_adam_values_scope_keeps_addressing_frozen():
+    cfg, model, tok, device, mounted = _setup(memory_adam_scope="values")
+    params, opt = setup_method(model, mounted, cfg, "memory_adam")
+    trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+    assert trainable and all((".w_up." in n or ".w_down." in n) and ".memory." in n for n in trainable)
+    assert not any("keys" in n or "query_projs" in n for n in trainable)
+
+
+def test_eval_qa_keeps_raw_samples():
+    from evaluate import N_SAMPLES, eval_qa
+
+    cfg, model, tok, device, mounted = _setup(eval_batch_size=4, max_new_tokens=5)
+    qa = [{"question": f"q{i}?", "answers": ["a"]} for i in range(6)]
+    out = eval_qa(model, tok, device, qa, qa[:2], cfg)
+    assert len(out["samples"]) == N_SAMPLES and out["samples"][0]["question"] == "q0?"
+    assert all(isinstance(s["ids"], list) and "raw" in s for s in out["samples"])
+    assert 10 in out["stop_ids"]  # the byte tokenizer's newline

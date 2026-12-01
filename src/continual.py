@@ -181,7 +181,11 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
             p.requires_grad_(True)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_backbone_ft, weight_decay=0.0)
     elif method == "memory_adam":
-        params = [p for w in mounted.values() for p in w.memory.parameters()]
+        if cfg.memory_adam_scope == "values":  # fixed addressing: keys / query projection frozen
+            params = [emb.weight for w in mounted.values() for bank in w.memory.banks
+                      for emb in (bank.w_up, bank.w_down)]
+        else:
+            params = [p for w in mounted.values() for p in w.memory.parameters()]
         for p in params:
             p.requires_grad_(True)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_memory_adam, weight_decay=0.0)
