@@ -214,6 +214,8 @@ def main() -> int:
             point["new_f1_gain_by_stream_quarter"] = [
                 mean(pe[a : a + q]) - mean(before_pe[a : a + q]) for a in range(0, q * 4, q) if a < len(pe)
             ]
+            # the gain itself, paired question by question over all written facts
+            point["new_f1_gain_ci"] = paired_bootstrap_ci(before_pe, pe)
             # forgetting probes, paired question by question against the pre-write run
             point["per_example"] = per_ex
             for key in ("nq", "triviaqa"):
@@ -233,6 +235,11 @@ def main() -> int:
         if final:
             quarters = " ".join(f"{g:+.1f}" for g in point["new_f1_gain_by_stream_quarter"])
             print(f"[stage3:{args.method}] new-fact gain by stream quarter (early -> late): {quarters}")
+            gci = point["new_f1_gain_ci"]
+            print(
+                f"[stage3:{args.method}] written-fact gain (paired, 95% CI): "
+                f"{gci['mean']:+.2f} [{gci['lo']:+.2f}, {gci['hi']:+.2f}] over {gci['n']} facts"
+            )
             for key, label in (("nq", "NQ"), ("triviaqa", "probe")):
                 ci = point[f"{key}_f1_delta_ci"]
                 if ci is not None:
