@@ -83,6 +83,19 @@ class Config:
     log_interval: int = 200
     val_batches: int = 16
 
+    # --- stage 3 continual update (spec §4.2) ---
+    fact_batch_size: int = 8
+    update_steps_per_batch: int = 4
+    update_lr_full_ft: float = 1e-5
+    update_lr_lora: float = 1e-4
+    update_lr_sparse: float = 2.0
+    lora_rank: int = 16
+    lora_alpha: float = 32.0
+    lora_targets: List[str] = field(default_factory=lambda: ["q_proj", "v_proj"])
+    sparse_top_t: int = 500
+    tfidf_background_batches: int = 200
+    eval_every_facts: int = 250
+
     # --- gates (spec §4) ---
     gate_min_nq_f1: float = 5.0
     gate_max_nq_f1_drop: float = 1.0

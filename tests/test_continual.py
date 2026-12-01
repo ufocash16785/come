@@ -1,0 +1,125 @@
+"""Stage 3 update methods (spec/come_spec_v3.md §4.2)."""
+import torch
+
+from backbone import ByteTokenizer, load_backbone
+from config import Config
+from continual import (
+    apply_lora,
+    background_document_frequency,
+    batch_slot_counts,
+    fact_loss,
+    make_fact_batch,
+    mask_slot_gradients,
+    setup_method,
+    tfidf_top_slots,
+)
+from parallel_mount import mount_memory
+
+FACTS = [
+    {"question": "capital of france?", "answers": ["paris"]},
+    {"question": "who wrote a much longer question than the other one?", "answers": ["someone"]},
+]
+
+
+def _setup(**overrides):
+    defaults = dict(
+        mount_layer_indices=[1, 2], bank_grid_sides=[16, 8], n_retrieval_heads=4,
+        total_active_neurons=32, query_dim=32,
+    )
+    defaults.update(overrides)
+    cfg = Config(**defaults).validate()
+    model, tok, device = load_backbone(cfg, dry_run=True)
+    mounted = mount_memory(model, cfg)
+    for w in mounted.values():
+        w.memory.eval()
+        for bank in w.memory.banks:
+            torch.nn.init.normal_(bank.w_up.weight, std=0.05)
+    return cfg, model, tok, device, mounted
+
+
+def test_fact_batch_masks_prompt_and_padding():
+    tok = ByteTokenizer()
+    batch = make_fact_batch(tok, FACTS, "cpu")
+    ids, labels, mask = batch["input_ids"], batch["labels"], batch["attention_mask"]
+    assert ids.shape == labels.shape == mask.shape
+    short = tok.decode(ids[0][labels[0] != -100].tolist())
+    assert short == " paris\n"
+    assert (labels[mask == 0] == -100).all() and (ids[0][mask[0] == 0] == tok.pad_token_id).all()
+
+
+def test_tfidf_prefers_rare_slots_and_only_accessed_ones():
+    counts = torch.tensor([10, 10, 0, 1])
+    df = torch.tensor([100, 0, 0, 0])  # slot 0 is hit by every background batch
+    top = tfidf_top_slots(counts, df, n_background=100, top_t=2)
+    assert top.tolist() == [1, 3]  # slot 0 has idf ~0; slot 2 was never accessed
+    assert tfidf_top_slots(counts, df, 100, top_t=10).numel() == 3
+    assert tfidf_top_slots(torch.zeros(4, dtype=torch.long), df, 100, 2).numel() == 0
+
+
+def test_slot_counts_ignore_padding():
+    cfg, model, tok, device, mounted = _setup()
+    batch = make_fact_batch(tok, FACTS, device)
+    with torch.no_grad():
+        model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+    per_token = cfg.chain_depth * cfg.n_retrieval_heads * cfg.top_k_per_step
+    for w in mounted.values():
+        counts = batch_slot_counts(w, batch["attention_mask"])
+        assert int(counts.sum()) == int(batch["attention_mask"].sum()) * per_token
+
+
+def test_sparse_memory_moves_only_selected_slots():
+    cfg, model, tok, device, mounted = _setup(sparse_top_t=5, update_lr_sparse=0.5)
+    bg = [torch.randint(0, 256, (2, 16)) for _ in range(3)]
+    df = background_document_frequency(model, mounted, bg, device)
+    params, opt = setup_method(model, mounted, cfg, "sparse_memory")
+    snapshot = {n: p.detach().clone() for n, p in model.named_parameters()}
+
+    batch = make_fact_batch(tok, FACTS, device)
+    opt.zero_grad()
+    fact_loss(model, batch).backward()
+    slots = {}
+    for idx, w in mounted.items():
+        slots[idx] = tfidf_top_slots(batch_slot_counts(w, batch["attention_mask"]), df[idx], len(bg), cfg.sparse_top_t)
+        assert 0 < slots[idx].numel() <= cfg.sparse_top_t
+        mask_slot_gradients(w, slots[idx])
+    opt.step()
+
+    changed_rows = 0
+    for name, p in model.named_parameters():
+        diff = (p.detach() != snapshot[name])
+        if not diff.any():
+            continue
+        assert ".memory.banks." in name and (".w_up." in name or ".w_down." in name), f"{name} moved"
+        layer_idx = int(name.split("layers.")[1].split(".")[0])
+        bank_idx = int(name.split("banks.")[1].split(".")[0])
+        offset = sum(b.n_experts for b in mounted[layer_idx].memory.banks[:bank_idx])
+        rows = diff.any(dim=1).nonzero().flatten() + offset
+        assert set(rows.tolist()) <= set(slots[layer_idx].tolist()), f"{name}: unselected slot moved"
+        changed_rows += rows.numel()
+    assert changed_rows > 0
+
+
+def test_lora_is_identity_at_insertion_and_trains_only_adapters():
+    cfg, model, tok, device, mounted = _setup()
+    batch = make_fact_batch(tok, FACTS, device)
+    with torch.no_grad():
+        ref = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+    params, opt = setup_method(model, mounted, cfg, "lora")
+    with torch.no_grad():
+        assert torch.equal(model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits, ref)
+    trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+    assert trainable and all("lora_" in n for n in trainable)
+    assert len(trainable) == 2 * len(cfg.lora_targets) * model.config.num_hidden_layers
+    for _ in range(2):
+        opt.zero_grad()
+        fact_loss(model, batch).backward()
+        opt.step()
+    with torch.no_grad():
+        assert not torch.equal(model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits, ref)
+
+
+def test_full_ft_trains_everything():
+    cfg, model, tok, device, mounted = _setup()
+    params, _ = setup_method(model, mounted, cfg, "full_ft")
+    assert all(p.requires_grad for p in model.parameters())
+    assert len(params) == len(list(model.parameters()))

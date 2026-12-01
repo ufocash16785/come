@@ -89,7 +89,7 @@ h_out = FFN_orig(h) + Δ_mem(h)
 | 1 基準 | 原模型的 NQ F1、TriviaQA F1、GSM8K NLL | NQ F1 ≥ 5（否則換 1.5B） | `eval_baseline.py` |
 | 2a 掛載 | 並聯掛載後重測 | logits 最大差 = 0，三項指標不變 | `mount_and_warmup.py` |
 | 2b 暖身 | 骨幹凍結，背景語料上訓練基底 Bank | 背景 val loss 不高於基準；路由未崩潰（見 §4.1）；NQ F1 下降 ≤ 1 點 | 同上 |
-| 3 baseline | full FT、LoRA、靜態 sparse memory | 遺忘排序與 Meta 同向 | 未實作 |
+| 3 baseline | full FT、LoRA、靜態 sparse memory | 遺忘排序與 Meta 同向（見 §4.2） | `continual_update.py`、`compare_stage3.py` |
 | 4 動態 Bank | 新事實寫入新 Bank，舊 Bank 凍結 | 同寫入 F1 下 NQ 下降小於靜態 | 未實作 |
 | 5 消融 | C=2、成長策略、bias 校準 | — | 未實作 |
 
@@ -115,6 +115,39 @@ v3.0 沿用 v1 的「slot 使用率 ≥ 50%」當門檻。首次 4090 實跑量�
 之後不因結果調整；若沒過，處理方式是改 query norm 或加 load balance 後重跑暖身，不是改線。
 
 `scripts/routing_report.py <checkpoint>` 可直接從既有 checkpoint 算出這些數字，不需重訓。
+
+### 4.2 階段 3：三個 baseline
+
+三種方法從同一個階段 2 checkpoint 出發，依相同順序單次走過 `triviaqa_new` 的 1000 筆事實，不重播。
+骨幹一律以 float32 載入（避免 full FT 與 LoRA 的小更新被 bf16 捨入吃掉），「寫入前」的數字在同一支腳本、同一 dtype 下重量。
+
+- **事實的形式**：`Q: {問題}
+A: {答案}
+`，與評測提示的結尾同形；loss 只算答案 token。
+- **每批**：`fact_batch_size` 筆事實、`update_steps_per_batch` 步（預設 8 筆、4 步）。
+- **評測**：每 `eval_every_facts` 筆事實量一次新知識 F1（`triviaqa_new`）、NQ F1、GSM8K NLL，
+  以及沒寫入過的 `triviaqa_probe` F1 當對照。
+
+| 方法 | 可訓練參數 | 優化器 | 預設學習率 |
+|---|---|---|---|
+| `full_ft` | 骨幹與記憶分支全部 | AdamW | 1e-5 |
+| `lora` | 每層 q_proj、v_proj 的 rank-16 adapter | AdamW | 1e-4 |
+| `sparse_memory` | 每批 TF-IDF 前 t 個 slot 的 w_up、w_down | SGD，無動量 | 2.0 |
+
+**sparse memory 的 slot 選擇**（依 arXiv 2510.15103）：
+
+- tf(i) = slot i 在本批非 padding token 上的存取次數佔比。
+- idf(i) = log((|B|+1) / (df(i)+1))，df(i) 是 `tfidf_background_batches` 個背景批次中存取過 slot i 的批次數。
+- 取 tf·idf 最高的 `sparse_top_t` 個（預設 500），每批在第一次 forward 時選定；其餘 slot 的梯度歸零。
+- key、bias、query 投影全部凍結。用無動量 SGD 是為了讓沒被選中的 slot 真的不動。
+
+**門檻**：三種方法各至少一次完成的執行，遺忘程度（NQ F1 相對下降 %）排序為
+full FT ≥ LoRA ≥ sparse memory。同一方法有多次執行時取遺忘最少的那次。
+這個比較只在三者的新知識 F1 相近時有意義；若 sparse memory 遺忘少只是因為沒學進去，不算過關。
+
+**與 Meta 設定的差異**（寫論文時要列出）：事實沒有做改寫擴增；每批多筆事實而非一筆；
+記憶池 65536 slot 而非 1M；專家形式是 PEER 而非純 value；LoRA 與 full FT 的參數量沒有對齊。
+預設超參沒有實測依據，學習率必須掃描。
 
 ## 5. 已知限制
 

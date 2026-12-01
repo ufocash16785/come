@@ -4,7 +4,7 @@
 用固定的公開資料協定（TriviaQA 新知識流 → NaturalQuestions / GSM8K 遺忘回測）
 研究持續學習時的「學得進去」與「不忘記」之間的取捨。
 
-完整設計見 [spec/come_spec_v3.md](spec/come_spec_v3.md)。本 repo 目前實作到階段 2。
+完整設計見 [spec/come_spec_v3.md](spec/come_spec_v3.md)。本 repo 目前實作到階段 3。
 
 ## 與前兩個 repo 的關係
 
@@ -31,13 +31,16 @@ src/
   routing_utils.py            causal window、query norm
   data.py                     固定資料協定的讀取、sha256 驗證、LM batch 串流
   evaluate.py                 QA F1、GSM8K NLL、背景 LM loss、slot 使用率
+  continual.py                階段 3：事實批次、LoRA、TF-IDF slot 選擇、梯度遮罩
   runlog.py                   CLI 與結果寫入
 scripts/
   prepare_data.py             一次性凍結資料到 data/*.jsonl + manifest.json
   eval_baseline.py            階段 1：原模型基準
   mount_and_warmup.py         階段 2：掛載恆等驗證 + 基底 Bank 暖身
   routing_report.py           從既有 checkpoint 重算路由集中度與崩潰門檻
-tests/                        17 個單元測試
+  continual_update.py         階段 3：以一種方法寫入事實流，追蹤學習與遺忘
+  compare_stage3.py           階段 3 彙總表與排序門檻
+tests/                        23 個單元測試
 ```
 
 ## 使用方式
@@ -76,23 +79,49 @@ dry-run 只寫 `results/dry_run.jsonl`。腳本在門檻未過時以 exit code 2
 | 1 基準 | NQ F1 ≥ 5，否則改用 `qwen15b_4090.yaml` |
 | 2a 掛載 | logits 最大差為 0，三項指標與原模型相同 |
 | 2b 暖身 | 背景 val loss 不高於基準、路由未崩潰（有效 slot ≥ 5% 且前 1% slot 佔比 ≤ 50%）、NQ F1 下降 ≤ 1 點 |
+| 3 baseline | 遺忘程度排序為 full FT ≥ LoRA ≥ sparse memory（在新知識 F1 相近時比較） |
 
 slot 使用率只記錄、不當門檻，理由見 spec §4.1。既有 checkpoint 可直接重新判定：
 
 ```bash
-python scripts/routing_report.py checkpoints/qwen05b_base_warmup.pt
+./run.sh scripts/routing_report.py checkpoints/qwen05b_base_warmup.pt
 ```
+
+## 階段 3：三個 baseline
+
+三種方法都從同一個暖身後的 checkpoint 出發，依相同順序單次走過 1000 筆 TriviaQA 事實、不重播：
+
+```bash
+./run.sh scripts/continual_update.py --method full_ft
+./run.sh scripts/continual_update.py --method lora
+./run.sh scripts/continual_update.py --method sparse_memory
+./run.sh scripts/compare_stage3.py               # 彙總表 + 排序門檻
+```
+
+學習率是掃描軸，預設值只是起點。用 `--override update_lr_lora=3e-4 --tag lr3e-4` 這樣的寫法
+掃描：`--tag` 讓每次執行在結果裡有不同名字，`compare_stage3.py` 會各列一行，
+門檻取每種方法遺忘最少的那一次。細節見 spec §4.2。
+
+## 實跑紀錄（4090，Qwen2.5-0.5B）
+
+| 階段 | 結果 |
+|---|---|
+| 1 | NQ F1 10.69，過關 |
+| 2a | 掛載後模型不變，過關 |
+| 2b | 背景 val loss 3.1779 → 3.1659；NQ F1 10.69 → 10.75；有效 slot 6.7%、前 1% slot 佔比 44.3%（262,144 tokens），過關 |
+
+2b 的有效 slot 比例離 5% 門檻只有 1.7 個百分點，851 個 slot 就佔一半存取；
+之後若調整 query norm 或加 load balance，這是第一個要看的數字。
 
 ## 目前的驗證範圍
 
-- 已驗證：16 個單元測試；三份 config 與數種消融組合的 dry-run；掛載恆等、
-  checkpoint 往返、關閉分支後還原骨幹、專家數上限防護、資料雜湊防竄改。
-- **尚未驗證**：真實 Qwen 權重的載入、`prepare_data.py` 對 HF Hub 的下載
-  （資料集 id 與欄位名稱未實測）、任何 GPU 訓練。dry-run 的骨幹是隨機權重，
-  其數值沒有意義，只代表程式路徑可執行。
+- 已驗證（CPU dry-run）：23 個單元測試；三份 config 與數種消融組合；掛載恆等、
+  checkpoint 往返、關閉分支後還原骨幹、專家數上限防護、資料雜湊防竄改；
+  階段 3 三種方法的完整流程，以及 sparse memory 只更新被選中 slot。
+- 已在 4090 實跑：資料凍結、階段 1、階段 2。
+- **尚未實跑**：階段 3。它的預設超參（學習率、每批步數、top-t）沒有任何實測依據。
 
 ## 尚未實作
 
-階段 3（full FT / LoRA / 靜態 sparse memory 三個 baseline）、階段 4（動態 Bank 對決）、
-階段 5（消融）。`add_bank` 與冷啟動邏輯已隨 `dynamic_bank_pool.py` 帶入並有測試，
-但還沒有接上新知識寫入流程。
+階段 4（動態 Bank 對決）、階段 5（消融）。`add_bank` 與冷啟動邏輯已隨
+`dynamic_bank_pool.py` 帶入並有測試，但還沒有接上新知識寫入流程。
