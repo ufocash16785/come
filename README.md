@@ -41,19 +41,28 @@ tests/                        16 個單元測試
 
 ## 使用方式
 
+一律透過 `./run.sh` 執行（它只多做兩件事：設 `USE_TF=0`、設 `PYTHONUNBUFFERED=1`）。
+
+> **為什麼要 `USE_TF=0`**：本機 `~/.local` 有舊版 tensorflow（對 numpy<2 編譯），而
+> `transformers` 在 import 時會探測 `is_tf_available()` 並真的 import TF，於是
+> `SystemError: initialization of _pywrap_checkpoint_reader raised unreported exception`
+> （外層顯示為 `AttributeError: _ARRAY_API not found`），任何碰到
+> `transformers.models.*` 的程式都會死。本專案是純 torch，關掉 TF 探測即可；
+> 在乾淨環境無副作用。設 `PYTHONUNBUFFERED=1` 是為了 log 重導到檔案時仍能即時看到階段輸出。
+
 ```bash
 pip install -r requirements.txt
-pytest -q tests
+./run.sh -m pytest -q tests
 
 # 不下載任何東西，CPU 幾秒內跑完整條路徑
-python scripts/eval_baseline.py --dry-run
-python scripts/mount_and_warmup.py --dry-run
+./run.sh scripts/eval_baseline.py --dry-run
+./run.sh scripts/mount_and_warmup.py --dry-run
 
 # 正式流程（4090）
-python scripts/prepare_data.py                 # 只跑一次，凍結資料
-python scripts/eval_baseline.py                # 階段 1
-python scripts/mount_and_warmup.py             # 階段 2
-python scripts/mount_and_warmup.py --config configs/qwen05b_4090_c2.yaml
+./run.sh scripts/prepare_data.py                 # 只跑一次，凍結資料
+./run.sh scripts/eval_baseline.py                # 階段 1
+./run.sh scripts/mount_and_warmup.py             # 階段 2
+./run.sh scripts/mount_and_warmup.py --config configs/qwen05b_4090_c2.yaml
 ```
 
 任何欄位都可用 `--override key=value` 覆寫。正式結果寫入 `results/runs.jsonl`，

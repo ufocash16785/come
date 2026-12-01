@@ -1,0 +1,78 @@
+{
+  "meta": {
+    "data_seed": 20261201,
+    "sources": {
+      "triviaqa": {
+        "path": "mandarjoshi/trivia_qa",
+        "name": "rc.nocontext",
+        "split": "validation"
+      },
+      "nq_eval": {
+        "path": "google-research-datasets/nq_open",
+        "name": "nq_open",
+        "split": "validation"
+      },
+      "nq_fewshot": {
+        "path": "google-research-datasets/nq_open",
+        "name": "nq_open",
+        "split": "train"
+      },
+      "gsm8k": {
+        "path": "openai/gsm8k",
+        "name": "main",
+        "split": "test"
+      },
+      "background": {
+        "path": "mlfoundations/dclm-baseline-1.0",
+        "split": "train",
+        "text_field": "text"
+      }
+    },
+    "sizes": {
+      "triviaqa_new": 1000,
+      "triviaqa_probe": 500,
+      "nq_heldout": 1000,
+      "gsm8k_heldout": 500,
+      "fewshot": 5,
+      "background_train": 20000,
+      "background_val": 500
+    }
+  },
+  "files": {
+    "triviaqa_new": {
+      "name": "triviaqa_new.jsonl",
+      "sha256": "90a477ec77daf780a90b56de6d618f0e4ae03027e91bf777ece85ebb24be146d",
+      "rows": 1000
+    },
+    "triviaqa_probe": {
+      "name": "triviaqa_probe.jsonl",
+      "sha256": "1462b8049ba775a4885bedb0afd6135d8e513d68aa9984416aa0cf34c2fe9273",
+      "rows": 500
+    },
+    "nq_heldout": {
+      "name": "nq_heldout.jsonl",
+      "sha256": "190daf191c8f09b908a800380bb6d2755c280a12c9bd0eddc1ecd271ecfdd313",
+      "rows": 1000
+    },
+    "gsm8k_heldout": {
+      "name": "gsm8k_heldout.jsonl",
+      "sha256": "c51ef20962856d0323b30fbb1404001c96bb1b60a1f40f42f87c0ad05dd80a18",
+      "rows": 500
+    },
+    "fewshot": {
+      "name": "fewshot.jsonl",
+      "sha256": "84c99c7455935ad6340db7ef4bc21612376e961bdb7c686a75388bb661f29bf0",
+      "rows": 5
+    },
+    "background_train": {
+      "name": "background_train.jsonl",
+      "sha256": "938d4c1f003662d37cf49916964eede9ad4a993953a09373e71f6b2759a0edaf",
+      "rows": 20000
+    },
+    "background_val": {
+      "name": "background_val.jsonl",
+      "sha256": "ca71050902ba6e8263c5cb23d22dba4b8de609fe9c1962bac653961009ad97d6",
+      "rows": 500
+    }
+  }
+}
