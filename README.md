@@ -40,6 +40,7 @@ scripts/
   routing_report.py           從既有 checkpoint 重算路由集中度與崩潰門檻
   continual_update.py         階段 3：以一種方法寫入事實流，追蹤學習與遺忘
   compare_stage3.py           階段 3 彙總表與排序門檻
+  diagnose_sparse.py          sparse memory 學不進去的診斷：步長探測、寫入與讀取的 slot 重疊
 tests/                        33 個單元測試
 ```
 
