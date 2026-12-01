@@ -40,7 +40,7 @@ scripts/
   routing_report.py           從既有 checkpoint 重算路由集中度與崩潰門檻
   continual_update.py         階段 3：以一種方法寫入事實流，追蹤學習與遺忘
   compare_stage3.py           階段 3 彙總表與排序門檻
-tests/                        25 個單元測試
+tests/                        33 個單元測試
 ```
 
 ## 使用方式
@@ -126,7 +126,7 @@ slot 使用率只記錄、不當門檻，理由見 spec §4.1。既有 checkpoin
 
 ## 目前的驗證範圍
 
-- 已驗證（CPU dry-run）：25 個單元測試；三份 config 與數種消融組合；掛載恆等、
+- 已驗證（CPU dry-run）：33 個單元測試；三份 config 與數種消融組合；掛載恆等、
   checkpoint 往返、關閉分支後還原骨幹、專家數上限防護、資料雜湊防竄改；
   階段 3 三種方法的完整流程，以及 sparse memory 只更新被選中 slot。
 - 已在 4090 實跑：資料凍結、階段 1、階段 2。

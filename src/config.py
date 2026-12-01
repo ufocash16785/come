@@ -111,6 +111,38 @@ class Config:
     top_k_per_step: Optional[int] = None
     init_total_experts: Optional[int] = None
 
+    def __post_init__(self) -> None:
+        """Coerce and type-check scalar fields. PyYAML reads `1e-6` (no
+        decimal point) as a *string*, so a YAML file or `--override lr=1e-6`
+        would otherwise hand a str to the optimizer long after startup."""
+        for name, f in self.__dataclass_fields__.items():
+            kind = str(f.type).replace("typing.", "")
+            optional = kind.startswith("Optional[")
+            if optional:
+                kind = kind[len("Optional["):-1]
+            if kind not in {"float", "int", "bool", "str"}:
+                continue
+            value = getattr(self, name)
+            if value is None:
+                assert optional, f"{name} must not be null"
+                continue
+            try:
+                if kind == "float" and not isinstance(value, bool):
+                    value = float(value)
+                elif kind == "int" and isinstance(value, str):
+                    value = int(value)
+            except ValueError:
+                raise TypeError(f"config field {name}={value!r} is not a valid {kind}") from None
+            ok = {
+                "float": isinstance(value, float),
+                "int": isinstance(value, int) and not isinstance(value, bool),
+                "bool": isinstance(value, bool),
+                "str": isinstance(value, str),
+            }[kind]
+            if not ok:
+                raise TypeError(f"config field {name}={value!r} must be {kind}, got {type(value).__name__}")
+            setattr(self, name, value)
+
     def to_dict(self) -> dict:
         return asdict(self)
 
