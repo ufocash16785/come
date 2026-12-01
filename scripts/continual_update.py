@@ -182,6 +182,7 @@ def main() -> int:
             "new_f1_gain": m["triviaqa_new"]["f1"] - ref_new,
             "new_facts_evaluated": len(idx),
             "new_stopped_pct": m["triviaqa_new"]["stopped_pct"],
+            "new_gen_tokens_mean": m["triviaqa_new"]["gen_tokens_mean"],
             "nq_f1": m["nq"]["f1"],
             "nq_drop_pct": 100.0 * (nq0 - m["nq"]["f1"]) / nq0 if nq0 > 0 else None,
             "probe_f1": m["triviaqa"]["f1"],
@@ -201,7 +202,7 @@ def main() -> int:
         scope = "full" if limit is None else f"{len(idx)} seen facts, first {limit}/probe set"
         print(
             line(f"[stage3:{args.method}] facts={facts_seen}", m)
-            + f" gain={point['new_f1_gain']:+.2f} stop={point['new_stopped_pct']:.0f}% [{scope}, {m['eval_seconds']}s]"
+            + f" gain={point['new_f1_gain']:+.2f} stop={point['new_stopped_pct']:.0f}% tok={point['new_gen_tokens_mean']:.1f} [{scope}, {m['eval_seconds']}s]"
         )
         if final:
             quarters = " ".join(f"{g:+.1f}" for g in point["new_f1_gain_by_stream_quarter"])

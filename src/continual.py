@@ -23,7 +23,11 @@ from backbone import TokenizerAdapter
 from config import Config
 from parallel_mount import ParallelMemoryFFN, decoder_layers
 
-UPDATE_METHODS = ("full_ft", "lora", "sparse_memory")
+UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam")
+# memory_adam is a diagnostic, not one of the three stage 3 baselines: it
+# updates every parameter of the memory branch with AdamW. It answers
+# "can this branch, mounted at this layer, store the facts at all?" with the
+# sparse-SGD write rule taken out of the picture.
 
 
 # ---------- fact batches ----------
@@ -168,6 +172,11 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
     elif method == "lora":
         params = apply_lora(model, cfg)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_lora, weight_decay=0.0)
+    elif method == "memory_adam":
+        params = [p for w in mounted.values() for p in w.memory.parameters()]
+        for p in params:
+            p.requires_grad_(True)
+        opt = torch.optim.AdamW(params, lr=cfg.update_lr_memory_adam, weight_decay=0.0)
     else:  # sparse_memory: slot values only; keys, biases and query projections stay frozen
         params = []
         for w in mounted.values():
