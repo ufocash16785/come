@@ -34,13 +34,14 @@ from typing import Dict, List, Optional, Tuple
 ROOT = Path(__file__).resolve().parents[1]
 
 METHODS = ["full_ft", "lora", "sparse_memory"]  # the gate compares these three
-SHOWN = METHODS + ["memory_adam", "backbone_ft"]  # diagnostics: listed, never gated
+SHOWN = METHODS + ["memory_adam", "backbone_ft", "sparse_adam"]  # diagnostics: listed, never gated
 LR_KEY = {
     "full_ft": "update_lr_full_ft",
     "lora": "update_lr_lora",
     "sparse_memory": "update_lr_sparse",
     "memory_adam": "update_lr_memory_adam",
     "backbone_ft": "update_lr_backbone_ft",
+    "sparse_adam": "update_lr_sparse_adam",
 }
 
 Point = Tuple[float, float, float]  # (lr, gain, nq_drop_pct)

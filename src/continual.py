@@ -23,7 +23,11 @@ from backbone import TokenizerAdapter
 from config import Config
 from parallel_mount import ParallelMemoryFFN, decoder_layers
 
-UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft")
+UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft", "sparse_adam")
+SPARSE_METHODS = ("sparse_memory", "sparse_adam")
+# sparse_adam is the sparse_memory write rule with AdamW in place of plain SGD: per batch only the
+# top-t TF-IDF slots receive a gradient, and the optimizer state is rebuilt for every batch (see
+# build_optimizer) so Adam momentum from an earlier batch cannot keep moving slots that this batch masked.
 # backbone_ft is the counterpart of memory_adam: AdamW on every backbone
 # parameter with the memory branch frozen. full_ft trains both, so
 # full_ft vs backbone_ft vs memory_adam shows where full FT's result comes from.
@@ -127,7 +131,27 @@ def background_document_frequency(
     return df
 
 
-def tfidf_top_slots(counts: torch.Tensor, df: torch.Tensor, n_background: int, top_t: int) -> torch.Tensor:
+@torch.no_grad()
+def stream_document_frequency(
+    model, mounted: Dict[int, ParallelMemoryFFN], tok: TokenizerAdapter, facts: List[dict],
+    batch_size: int, device,
+) -> Tuple[Dict[int, torch.Tensor], int]:
+    """df[i] = number of fact batches of the stream in which slot i was accessed
+    (pad positions excluded). Returns (df per layer, number of batches)."""
+    df = {idx: torch.zeros(w.memory.total_experts, dtype=torch.long) for idx, w in mounted.items()}
+    n = 0
+    for start in range(0, len(facts), batch_size):
+        batch = make_fact_batch(tok, facts[start : start + batch_size], device)
+        model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+        for idx, w in mounted.items():
+            df[idx] += (batch_slot_counts(w, batch["attention_mask"]) > 0).long()
+        n += 1
+    return df, n
+
+
+def tfidf_top_slots(
+    counts: torch.Tensor, df: torch.Tensor, n_background: int, top_t: int, positive_only: bool = False
+) -> torch.Tensor:
     """Indices of the top-t slots by TF-IDF: tf = share of this batch's
     accesses, idf = log((|B|+1) / (df+1)). Only slots the batch actually
     accessed are eligible, so fewer than t may be returned."""
@@ -135,11 +159,13 @@ def tfidf_top_slots(counts: torch.Tensor, df: torch.Tensor, n_background: int, t
     tf = counts.double() / total
     idf = torch.log((n_background + 1.0) / (df.double() + 1.0))
     score = tf * idf
-    accessed = int((counts > 0).sum())
-    k = min(top_t, accessed)
+    eligible = counts > 0
+    if positive_only:  # idf = 0 means "accessed in every batch": never worth writing
+        eligible = eligible & (score > 0)
+    k = min(top_t, int(eligible.sum()))
     if k == 0:
         return torch.empty(0, dtype=torch.long)
-    score = score.masked_fill(counts == 0, float("-inf"))
+    score = score.masked_fill(~eligible, float("-inf"))
     return score.topk(k).indices
 
 
@@ -159,6 +185,13 @@ def mask_slot_gradients(wrapper: ParallelMemoryFFN, slots: torch.Tensor) -> None
 
 
 # ---------- method setup ----------
+
+def build_optimizer(params: List[nn.Parameter], cfg: Config, method: str) -> torch.optim.Optimizer:
+    """Fresh optimizer for the sparse methods (sparse_adam calls this again at every batch)."""
+    if method == "sparse_adam":
+        return torch.optim.AdamW(params, lr=cfg.update_lr_sparse_adam, weight_decay=0.0)
+    return torch.optim.SGD(params, lr=cfg.update_lr_sparse)  # plain SGD: a masked slot truly does not move
+
 
 def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, method: str):
     """Set requires_grad for `method` and build its optimizer.
@@ -189,13 +222,12 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
         for p in params:
             p.requires_grad_(True)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_memory_adam, weight_decay=0.0)
-    else:  # sparse_memory: slot values only; keys, biases and query projections stay frozen
+    else:  # sparse_memory / sparse_adam: slot values only; keys, biases and query projections stay frozen
         params = []
         for w in mounted.values():
             for bank in w.memory.banks:
                 for emb in (bank.w_up, bank.w_down):
                     emb.weight.requires_grad_(True)
                     params.append(emb.weight)
-        # plain SGD: no momentum / weight decay, so a masked slot truly does not move
-        opt = torch.optim.SGD(params, lr=cfg.update_lr_sparse)
+        opt = build_optimizer(params, cfg, method)
     return params, opt

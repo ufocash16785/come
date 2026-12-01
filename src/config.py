@@ -102,6 +102,13 @@ class Config:
     lora_alpha: float = 32.0
     lora_targets: List[str] = field(default_factory=lambda: ["q_proj", "v_proj"])
     sparse_top_t: int = 500
+    # sparse_adam: AdamW (fresh state every batch) on the TF-IDF-selected slots only.
+    # sparse_df_source: what "common" means for the TF-IDF idf term --
+    #   background: slot access over pre-training-style text (the sparse_memory baseline)
+    #   stream:     slot access over the fact batches themselves, so slots that every
+    #               fact (and the Q:/A: template) uses get idf ~ 0 and are never written
+    update_lr_sparse_adam: float = 3e-3
+    sparse_df_source: str = "background"
     tfidf_background_batches: int = 200
     eval_every_facts: int = 250
 
@@ -169,6 +176,7 @@ class Config:
         assert len(self.bank_grid_sides) <= self.max_banks
         assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
         assert self.memory_adam_scope in {"all", "values"}
+        assert self.sparse_df_source in {"background", "stream"}
         self.init_total_experts = sum(m * m for m in self.bank_grid_sides)
         cap = self.max_total_experts if self.allow_large_memory else min(
             self.max_total_experts, MAX_EXPERTS_4090

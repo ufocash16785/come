@@ -5,6 +5,7 @@ from backbone import ByteTokenizer, load_backbone
 from config import Config
 from continual import (
     apply_lora,
+    build_optimizer,
     background_document_frequency,
     batch_slot_counts,
     fact_loss,
@@ -195,3 +196,61 @@ def test_eval_qa_keeps_raw_samples():
     assert len(out["samples"]) == N_SAMPLES and out["samples"][0]["question"] == "q0?"
     assert all(isinstance(s["ids"], list) and "raw" in s for s in out["samples"])
     assert 10 in out["stop_ids"]  # the byte tokenizer's newline
+
+
+def test_tfidf_positive_only_drops_slots_every_batch_uses():
+    counts = torch.tensor([10, 10, 0, 1])
+    df = torch.tensor([100, 0, 0, 0])
+    assert tfidf_top_slots(counts, df, 100, top_t=10, positive_only=True).tolist() == [1, 3]
+    all_common = torch.tensor([100, 100, 100, 100])
+    assert tfidf_top_slots(counts, all_common, 100, top_t=10, positive_only=True).numel() == 0
+    # default behaviour (the sparse_memory baseline) is unchanged: zero-idf slots stay eligible
+    assert tfidf_top_slots(counts, all_common, 100, top_t=10).numel() == 3
+
+
+def test_stream_document_frequency_counts_batches_not_tokens():
+    from continual import stream_document_frequency
+
+    cfg, model, tok, device, mounted = _setup()
+    facts = FACTS * 3  # 6 facts -> 3 batches of 2
+    df, n = stream_document_frequency(model, mounted, tok, facts, 2, device)
+    assert n == 3
+    for idx, w in mounted.items():
+        assert df[idx].numel() == w.memory.total_experts
+        assert int(df[idx].max()) <= n and int(df[idx].max()) >= 1
+
+
+def test_sparse_adam_leaves_old_slots_alone_in_a_later_batch():
+    # Adam momentum from batch 1 would keep moving batch-1 slots during batch 2 unless the
+    # optimizer is rebuilt per batch. Slots selected only in batch 1 must be frozen in batch 2.
+    cfg, model, tok, device, mounted = _setup(sparse_top_t=6, update_lr_sparse_adam=1e-2)
+    df, n = {idx: torch.zeros(w.memory.total_experts, dtype=torch.long) for idx, w in mounted.items()}, 4
+    params, _ = setup_method(model, mounted, cfg, "sparse_adam")
+    batches = [make_fact_batch(tok, [f], device) for f in FACTS]
+    selected = []
+    for batch in batches:
+        opt = build_optimizer(params, cfg, "sparse_adam")
+        slots = {}
+        before = {n_: p.detach().clone() for n_, p in model.named_parameters()}
+        for step in range(3):
+            opt.zero_grad()
+            fact_loss(model, batch).backward()
+            if step == 0:
+                for idx, w in mounted.items():
+                    slots[idx] = tfidf_top_slots(
+                        batch_slot_counts(w, batch["attention_mask"]), df[idx], n, cfg.sparse_top_t, positive_only=True
+                    )
+            for idx, w in mounted.items():
+                mask_slot_gradients(w, slots[idx])
+            opt.step()
+        for name, p in model.named_parameters():
+            diff = p.detach() != before[name]
+            if not diff.any():
+                continue
+            layer_idx = int(name.split("layers.")[1].split(".")[0])
+            bank_idx = int(name.split("banks.")[1].split(".")[0])
+            offset = sum(b.n_experts for b in mounted[layer_idx].memory.banks[:bank_idx])
+            rows = diff.any(dim=1).nonzero().flatten() + offset
+            assert set(rows.tolist()) <= set(slots[layer_idx].tolist()), f"{name}: unselected slot moved"
+        selected.append(slots)
+    assert any(s.numel() > 0 for s in selected[0].values())

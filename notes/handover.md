@@ -575,7 +575,7 @@ NQ 下降 63.2%，NQ dF1 −6.99 [−8.52, −5.46]，probe dF1 −10.12 [−13.
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 59 passed
+./run.sh -m pytest -q tests                                  # 應為 62 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
@@ -583,6 +583,7 @@ NQ 下降 63.2%，NQ dF1 −6.99 [−8.52, −5.46]，probe dF1 −10.12 [−13.
 ./run.sh scripts/continual_update.py --method full_ft --override update_lr_full_ft=1.0e-6 --tag lr1e-6
 ./run.sh scripts/compare_stage3.py [--targets 3,10,20]
 ./run.sh scripts/continual_update.py --method memory_adam --save-branch --tag X ...   # 另存 checkpoints/<run_id>_final.pt
+./run.sh scripts/continual_update.py --method sparse_adam --override sparse_df_source=stream --override update_lr_sparse_adam=3e-3 --tag X   # TF-IDF 遮罩 + Adam，每批重建優化器
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<run_id>_final.pt         # 分支輸出尺度、slot 共用、位址漂移、劑量反應
 ```
 

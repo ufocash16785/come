@@ -26,13 +26,16 @@ import torch
 
 from backbone import load_backbone
 from continual import (
+    SPARSE_METHODS,
     UPDATE_METHODS,
+    build_optimizer,
     background_document_frequency,
     batch_slot_counts,
     fact_loss,
     make_fact_batch,
     mask_slot_gradients,
     setup_method,
+    stream_document_frequency,
     tfidf_top_slots,
 )
 from data import TokenStream, sha256_file
@@ -145,13 +148,19 @@ def main() -> int:
     print(line(f"[stage3:{args.method}] before ", before) + f" ({before['eval_seconds']}s)")
 
     df, n_bg = None, 0
-    if args.method == "sparse_memory":
-        bg_batches = TokenStream(
-            protocol["background_train"], tok, cfg.seq_len, cfg.micro_batch_size, cycle=False
-        ).take(cfg.tfidf_background_batches)
-        n_bg = len(bg_batches)
-        df = background_document_frequency(model, mounted, bg_batches, device)
-        print(f"[stage3:sparse_memory] background document frequency over {n_bg} batches")
+    if args.method in SPARSE_METHODS:
+        if cfg.sparse_df_source == "stream":
+            df, n_bg = stream_document_frequency(
+                model, mounted, tok, protocol["triviaqa_new"], cfg.fact_batch_size, device
+            )
+            print(f"[stage3:{args.method}] document frequency over the {n_bg} fact batches of the stream")
+        else:
+            bg_batches = TokenStream(
+                protocol["background_train"], tok, cfg.seq_len, cfg.micro_batch_size, cycle=False
+            ).take(cfg.tfidf_background_batches)
+            n_bg = len(bg_batches)
+            df = background_document_frequency(model, mounted, bg_batches, device)
+            print(f"[stage3:{args.method}] background document frequency over {n_bg} batches")
 
     params, opt = setup_method(model, mounted, cfg, args.method)
     n_trainable = sum(p.numel() for p in params)
@@ -235,21 +244,25 @@ def main() -> int:
 
     for start in range(0, len(facts), cfg.fact_batch_size):
         batch = make_fact_batch(tok, facts[start : start + cfg.fact_batch_size], device)
+        if args.method == "sparse_adam":
+            opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}
         loss_val = float("nan")
         for step in range(cfg.update_steps_per_batch):
             opt.zero_grad(set_to_none=True)
             loss = fact_loss(model, batch)
-            if args.method == "sparse_memory" and step == 0:
+            if args.method in SPARSE_METHODS and step == 0:
                 # slots are chosen once per batch, from its first forward
                 for idx, w in mounted.items():
                     counts = batch_slot_counts(w, batch["attention_mask"])
-                    slots[idx] = tfidf_top_slots(counts, df[idx], n_bg, cfg.sparse_top_t)
+                    slots[idx] = tfidf_top_slots(
+                        counts, df[idx], n_bg, cfg.sparse_top_t, positive_only=args.method == "sparse_adam"
+                    )
                     touched[idx][slots[idx]] = True
             loss.backward()
             loss_val = loss.item()
             assert math.isfinite(loss_val), f"non-finite loss at fact {start}"
-            if args.method == "sparse_memory":
+            if args.method in SPARSE_METHODS:
                 for idx, w in mounted.items():
                     mask_slot_gradients(w, slots[idx])
             else:
@@ -262,9 +275,9 @@ def main() -> int:
             next_eval += cfg.eval_every_facts
 
     final = record(len(facts), loss_val, final=True)
-    slots_touched = {str(k): int(v.sum()) for k, v in touched.items()} if args.method == "sparse_memory" else None
+    slots_touched = {str(k): int(v.sum()) for k, v in touched.items()} if args.method in SPARSE_METHODS else None
     if slots_touched:
-        print(f"[stage3:sparse_memory] distinct slots ever updated: {slots_touched}")
+        print(f"[stage3:{args.method}] distinct slots ever updated: {slots_touched}")
 
     run_id = f"{cfg.run_id}_{args.method}" + (f"_{args.tag}" if args.tag else "")
     if args.save_branch:
