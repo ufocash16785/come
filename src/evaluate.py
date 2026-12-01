@@ -90,6 +90,7 @@ def eval_qa(
     order = sorted(range(len(examples)), key=lambda i: len(prompts[i]))
     f1_sum = em_sum = 0.0
     f1_each = [0.0] * len(examples)
+    stopped_n = 0
     for start in range(0, len(order), cfg.eval_batch_size):
         idxs = order[start : start + cfg.eval_batch_size]
         ids, mask = _pad([prompts[i] for i in idxs], tok.pad_token_id, left=True, device=device)
@@ -102,13 +103,23 @@ def eval_qa(
             eos_token_id=stop_ids,
         )
         for row, i in zip(out[:, ids.shape[1]:].tolist(), idxs):
-            text = tok.decode(row).strip().split("\n")[0].strip()
+            full_text = tok.decode(row)
+            # "stopped" = the model ended its answer (newline / eos) inside the
+            # token budget. A model that stops being able to do so is degrading,
+            # and every unstopped row costs the full max_new_tokens.
+            stopped_n += int("\n" in full_text or tok.eos_token_id in row)
+            text = full_text.strip().split("\n")[0].strip()
             f1, em = best_f1_em(text, examples[i]["answers"])
             f1_sum += f1
             f1_each[i] = 100.0 * f1
             em_sum += em
     n = max(len(examples), 1)
-    out = {"f1": 100.0 * f1_sum / n, "em": 100.0 * em_sum / n, "n": len(examples)}
+    out = {
+        "f1": 100.0 * f1_sum / n,
+        "em": 100.0 * em_sum / n,
+        "n": len(examples),
+        "stopped_pct": 100.0 * stopped_n / n,
+    }
     if per_example:
         out["per_example_f1"] = f1_each  # in the order of `examples`
     return out
