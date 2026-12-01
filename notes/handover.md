@@ -1,0 +1,504 @@
+# CoME 交接文件
+
+| 項目 | 內容 |
+|---|---|
+| 專案 | CoME（Chain of Micro Experts） |
+| repo | `github.com/ufocash16785/come`（main） |
+| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 44 個通過） |
+| 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
+| 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
+
+**證據等級**：本文把「已實測」「單元測試／dry-run 驗證」「推論」分開標示。實測數字來自 4090 機器（寶兒姐）的回報，整理者沒有看過原始 `results/runs.jsonl`，引用進論文前請回頭核對。
+
+---
+
+## 0. 先讀這裡（一分鐘版）
+
+**在做什麼**：在凍結的預訓練 Qwen2.5-0.5B 的第 12 層，並聯掛載一個零初始化的「動態 PEER 記憶分支」（65536 個單神經元微專家），研究持續寫入新事實時，記憶型更新能否比 full FT、LoRA 更好地「學得進去又不忘舊的」。
+
+**目前走到哪**：階段 1、2 過關；階段 3（三個 baseline）已跑完首輪；階段 4（動態 Bank）**尚未開始，且有前置阻礙**。
+
+**三個最重要的事實**：
+
+1. full FT 在低學習率（≤ 1e-6）學得最多（+23.8 F1）、遺忘近乎測不到；LoRA 上限約 +3.6；**靜態 sparse memory 在任何學習率都學不進去**（最高 +0.27，在雜訊內）。
+2. sparse 失敗的原因**未明**：寫入規則不好（H1），或掛載點／讀出路徑不對（H2）。分辨它的實驗 `memory_adam` 已實作、**尚未實跑**。
+3. 階段 4 要用的 `add_bank` 冷啟動有一個**已驗證的缺陷**：新 Bank 在掛載後永遠選不進 Top-k，因此不會被訓練（§6 P1）。階段 4 開工前必須先解決。
+
+**接手後的前三件事**：
+
+1. 在 4090 上依序跑 `memory_adam`（lr 1e-4、1e-3）、`backbone_ft`（lr 3e-7、1e-6）、full FT 補兩點（§9），貼回 `compare_stage3.py` 全表。
+2. 依 §9 的決策樹判讀；若 `memory_adam` 也學不進去，先重新設計掛載點，不做階段 4。
+3. 修 §6 P1，再把 `growth_controller` 從 dynamicn 移植進來。
+
+---
+
+## 1. 研究目標與假說（現行）
+
+核心問題：持續學習時，把新知識只寫進極少數「微專家」，是否比全參數或低秩更新更能避免遺忘？
+
+| 假說 | 內容 | 現況 |
+|---|---|---|
+| **H3**（核心） | 只更新「新知識相對高激活」的少數微專家，舊任務衰退遠低於 full FT 與 LoRA | **此協定下無法驗證**：靜態 sparse 學不進去；full FT 低學習率本身幾乎不忘，沒有可超越的空間（§7） |
+| H4 | 總專家數相等時，「凍結基底 Bank + 動態追加新 Bank」的遺忘低於固定池稀疏覆寫 | 未開始；有前置阻礙（§6 P1、P3） |
+| H5 | 新 Bank 用新資料查詢向量做子鍵播種，加上 `w_up=0`，可同時做到「第 0 步零衝擊」與「新知識能路由進新 Bank」 | **零衝擊成立；可路由性目前不成立**（§6 P1） |
+| H6 | 同邊長 Bank 打包成 3D 張量批次檢索，多 Bank 吞吐折損 ≤ 15% | 等價性已有單元測試；**吞吐未量測** |
+| H1 | 固定活躍神經元數下，鏈長 C ≥ 2 在多跳推理上勝過 C = 1 | 降為消融項；**未做**。v1 當初在合成資料上無法判定 |
+| H2 | 因果視窗路由（W > 1）改善消歧並提高相鄰 token 專家重用 | 程式保留（預設關閉）；**未做** |
+
+---
+
+## 2. 架構規格（現行）
+
+### 2.1 單神經元微專家與 PEER 輸出
+
+- 每個微專家 `i` 由一對向量組成：`u_i = w_down[i]`、`v_i = w_up[i]`，皆為 `R^d`。專家函數 `e_i(x) = σ(u_i·x)·v_i`，`σ` 為 sigmoid（實作用 `torch.sigmoid`）。
+- 對每個 token，每個檢索 head 取 Top-k 個專家，分數 `s` 經 softmax 得權重。**實作的精確輸出**：
+
+```
+PEER(x) = (1/h) · Σ_{head=1..h} Σ_{j ∈ TopK_head} softmax(s_head)_j · σ(u_j·x) · v_j
+```
+
+  softmax 是對**單一 head 內的 k 個被選中專家**做的（多 Bank 時是跨 Bank 的全域 Top-k）。這個「共享一個 softmax」的性質是 §6 P1 的根源。
+- 可選的共享密集專家（`n_shared_neurons > 0`）：`Linear(d→M) → GELU → Linear(M→d)`，加在 PEER 輸出上。現行預設 0（關閉），未使用。
+
+### 2.2 Product Key 兩階段精確檢索
+
+- 查詢 `q ∈ R^{h×d_q}` 切成前後兩半 `q1, q2`（各 `d_q/2`）。每個 Bank 有兩張子鍵表 `keys1, keys2 ∈ R^{[C, h, m, d_q/2]}`（C 為鏈步數，每步獨立）。
+- 第一階段：`q1`、`q2` 各自與子鍵表做內積，各取 Top-`k_sub`（`k_sub = min(m, k)`）。第二階段：在 `k_sub²` 個候選（兩半分數相加）上取 Top-`k_sub`。專家編號 `i·m + j`，`m` 為子鍵數，`N = m²`。
+- **精確性**：兩階段結果與對全部 `m²` 個專家做暴力 Top-k 完全相同（單元測試 `test_single_bank_product_key_matches_brute_force`）。
+- 複雜度 `O((m + k²)·d_q)`，遠低於對 `N` 個專家逐一計分。
+
+### 2.3 CoE 鏈（Chain-of-Experts）
+
+同一層內做 `C` 步迭代檢索，每步用獨立的路由器（`router_sharing=independent`，各步有自己的 `query_proj`、`query_norm`、子鍵表）：
+
+```
+inner_residual = true :  x(t) = x(t-1) + γ_t · PEER_t(x(t-1)),   輸出 x(C)
+inner_residual = false:  每步都以原始輸入 x(0) 檢索，Δ_t = γ_t·PEER_t(x(0))，輸出 x(0) + Σ Δ_t
+```
+
+- `γ_t`：`inv_sqrt_c` → `λ/√C`（預設 λ=1）；`none` → 1；`learnable` → 可學習參數，初始 `λ/√C`。
+- `C=1` 退化為標準單次平行 PEER。
+- **等計算量（iso-compute）**：固定每 token 總活躍神經元數 `D_act`，每步 `k = D_act / (C·h)`，須整除。現行預設 `D_act=32, h=4`，故 C=1 時 k=8，C=2 時 k=4。
+- 並聯掛載使用的是 `forward_delta`（只回傳各步增量之和，不含輸入），見 §2.9。
+
+### 2.4 因果多 Token 語境視窗（保留、預設關閉）
+
+對位置 `p`，取過去 `W` 個 token 的因果平均 `x̄_p = mean(x_{max(1,p-W+1)..p})`，與當前 token 混合：
+
+```
+z_p = (1-α)·x_p + α·x̄_p ,     q = QueryNorm(W_q · z_p)
+```
+
+`W=1` 或 `α=0` 時嚴格退化為單 token 路由。實作在 `routing_utils.causal_window_mean`。現行預設 `W=1, α=0`，沒有任何實驗用過它。
+
+### 2.5 動態平方和微專家池（Sum-of-Squares Bank pool）
+
+總專家數 `N = Σ_b m_b²`（例：`64²+32²+32² = 6144`），打破單一網格只能是 `m²` 的限制，並允許執行期追加。
+
+- 每個 Bank `b`：邊長 `m_b`、`w_down_b, w_up_b ∈ R^{m_b² × d}`、各鏈步獨立子鍵表 `keys1_b, keys2_b ∈ R^{[C,h,m_b,d_q/2]}`、可學習分數偏置 `β_{t,b} ∈ R^{[C,h,1]}`（`bank_bias_mode=learnable`）。
+- **兩層精確全域 Top-k**：(1) 各 Bank 內獨立做 Product Key 檢索，取 `k'_b = min(m_b, k)` 個候選；(2) 候選分數加上該 Bank 的偏置 `β`，跨 Bank 拼接後取全域 Top-k。因為全域前 k 名必然屬於各自 Bank 的前 k 名，結果與對全部 `N` 個專家暴力搜尋**完全等價**（單元測試 `test_sum_of_squares_global_topk_matches_brute_force`）。
+- 全域專家編號 = 前面所有 Bank 的專家數累加 + 該 Bank 內編號（路由計數與 `add_bank` 都依賴「既有編號永不改變」）。
+- 合法性：`Σ_b min(m_b, k) ≥ k`，確保候選總數夠取 k 個。
+
+### 2.6 同尺寸分組向量化（Homogeneous Tile Batching）
+
+把邊長相同的多個 Bank 的子鍵堆成 `[G, h, m, d_q/2]`，用一次 `einsum` 完成整組檢索，再做跨組全域歸併，避免逐 Bank 啟動 kernel。等價性已有單元測試（`test_homogeneous_batching_matches_naive_loop`）；**吞吐收益未在 4090 上量測**。`use_torch_compile` 在 v1 spec 有定義，**本專案未實作**。
+
+### 2.7 `add_bank`：動態掛載新 Bank 與冷啟動
+
+呼叫 `layer.add_bank(m_new, calib_inputs, ...)` 時不改動既有 Bank 的張量與編號，依序做：
+
+1. **子鍵播種**（`new_bank_key_init`）：用校準輸入跑無梯度前向，收集各鏈步的查詢向量，前後兩半分別做 K-Means（群數 `m_new`）當作新 Bank 的子鍵初值；`query_sample` 為抽樣；`random` 保留預設隨機初始化。
+2. **輸出歸零**（`new_bank_v_init`）：`w_up` 初始化為 0（`zero`）或 `N(0,1e-4)`（`small_normal`），`w_down` 為標準常態。掛載瞬間新 Bank 的輸出貢獻嚴格為 0。
+3. **偏置校準**（`bank_bias_mode=learnable`）：設定 `β_{t,new}` 使新 Bank 掛載初期的路由分數關係符合預期（細節與**問題**見下）。
+4. **凍結**（`base_bank_freeze_on_grow=true`）：凍結該層全部既有參數（含各 Bank、query 投影、共享專家），只訓練新 Bank 的 `w_down, w_up, keys1, keys2, bank_bias`。
+
+**與 v2 spec 的差異（實作解讀）**：
+
+- spec 第 3 步要求新 Bank 在新資料上的分數**略高於**基底 Bank 的第 k 名門檻。實作改為「worst-case 下限」：`β = min_over_batch(既有 Bank 第 k 名分數) − max_over_batch(新 Bank 最佳分數) − init_bias_margin`，保證在校準批次的**每個位置**新 Bank 都排不進 Top-k。理由：單元測試要求 `add_bank` 前後對舊輸入的輸出差 < 1e-6，而 `w_up=0` 並不足以保證這點（見 §6 P1）。最初用的中位數版本會讓約一半位置翻轉，已棄用。
+- K-Means 是簡化版（隨機取點初始化、5 次迭代、以**內積**而非歐氏距離指派；token 數少於群數時改為有放回抽樣），不是 Mini-Batch K-Means。
+- 子鍵播種與偏置校準共用同一份 `calib_inputs`。
+
+### 2.8 成長觸發（Growth Triggers）
+
+| 策略 | 行為 |
+|---|---|
+| `static_sum` | 不成長，僅測試靜態平方和與向量化 |
+| `scheduled_append` | 每 `grow_every_n_batches` 個批次追加一個邊長 `growth_tile_side` 的 Bank |
+| `surprise_triggered` | 新批次在既有 Bank 上的平均 Top-1 路由分數低於歷史第 `surprise_quantile` 百分位，或新舊激活衝突率超過 `conflict_threshold`，才追加；否則退回稀疏微調 |
+
+上限由 `max_banks`、`max_total_experts` 限制。**此邏輯在 dynamicn repo 的 `src/growth_controller.py`，尚未移植到 come**。dynamicn 版本的簡化：驚訝度探針用的是 embedding 層代理（非真實隱狀態）、衝突率定義簡化、每層分別記錄歷史（以 `id(layer)` 為鍵）。階段 4 要重新檢視。
+
+### 2.9 並聯掛載（v3 的核心設計）
+
+不替換原 FFN，而是並聯：
+
+```
+h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （forward_delta）
+```
+
+- 所有 Bank 的 `w_up` 零初始化 → 掛載瞬間 `Δ_mem ≡ 0`，模型與原模型**逐位元相同**（單元測試與 4090 實跑皆確認 logits 最大差為 0，train 與 eval 模式都成立）。
+- 分支固定用 float32 運算：輸入由骨幹 dtype 轉入，輸出轉回，避免 bf16 參數更新的精度問題。
+- 整個骨幹凍結，只有分支可訓練。可用 `set_memory_enabled(False)` 關閉分支，輸出回到原模型（單元測試覆蓋）。
+- 掛載點：Qwen2.5-0.5B（24 層、hidden 896）的第 12 層，單一 Bank `[256]`（65536 專家），C=1、h=4、k=8，`query_dim=256`、query norm 用 BatchNorm。分支參數約 **118.6M**：`w_down + w_up = 2×65536×896 = 117.4M`、query 投影 0.92M、子鍵 0.26M。
+- 儲存：checkpoint 只存分支權重與每 slot 背景存取次數，不重存骨幹。
+- **階段 3 更新時分支一律用 eval 模式**（BatchNorm 固定統計量），否則舊輸入的路由會漂移；階段 2 暖身訓練時用 train 模式，結束後切回 eval。
+
+### 2.10 靜態稀疏記憶更新（baseline，依 arXiv 2510.15103）
+
+- 每批新事實：統計各 slot 在**非 padding token** 上的存取次數 → `tf = 該批存取佔比`；`idf = log((|B|+1)/(df+1))`，`df` 為 200 個背景批次中存取過該 slot 的批次數；取 `tf·idf` 最高的 `top_t`（預設 500）個、且該批實際存取過的 slot。
+- 只更新被選中 slot 的 `w_up`、`w_down`：其餘 slot 的梯度歸零；key、bias、query 投影全部凍結。用**無動量 SGD**，確保沒被選中的 slot 真的不動（測試覆蓋）。
+- 每批事實的 slot 在第一次 forward 後決定一次，之後的更新步沿用。
+
+---
+
+## 3. 參數定義表（現行）
+
+下表「現行預設」取自 `src/config.py`；「規格原定範圍」為 v1.2 / v2.0 spec 的建議掃描範圍，**實際大多沒掃**。所有欄位都可用 `--override key=value` 覆寫。`Config` 在建立時會做型別轉換與檢查（PyYAML 會把不含小數點的 `1e-6` 讀成字串，已處理）。
+
+### 3.1 骨幹與掛載
+
+| 變數 | 符號 | 現行預設 | 說明 |
+|---|---|---|---|
+| `backbone_name` | — | `Qwen/Qwen2.5-0.5B` | 階段 1 的 NQ F1 < 5 時換 `Qwen2.5-1.5B`（`configs/qwen15b_4090.yaml`，掛第 14 層） |
+| `backbone_dtype` | — | `bfloat16` | CUDA 上的骨幹 dtype；CPU 一律 float32；**階段 3 腳本強制 float32** |
+| `mount_layer_indices` | — | `[12]` | 並聯掛載的層；多層時每層一個獨立分支 |
+| `d_model` | `d` | 由骨幹填入 | Qwen2.5-0.5B 為 896 |
+
+### 3.2 記憶分支
+
+| 變數 | 符號 | 現行預設 | 規格原定範圍 | 說明與約束 |
+|---|---|---|---|---|
+| `bank_grid_sides` | `{m_b}` | `[256]` | `[64]`、`[64,32,32]`、`[64,32,32,32,32]` | 每個 `m_b ≥ 2`；`N = Σ m_b²` |
+| `chain_depth` | `C` | `1` | `1, 2, 4` | 鏈步數；`C=2` 見 `qwen05b_4090_c2.yaml`（消融，未跑） |
+| `total_active_neurons` | `D_act` | `32` | `64, 128, 256` | 須能被 `C·h` 整除；`k = D_act/(C·h)` |
+| `n_retrieval_heads` | `h` | `4` | `4, 8, 16` | Product Key 檢索頭數 |
+| `query_dim` | `d_q` | `256` | `64, 128, 256` | 偶數；每半 `d_q/2` |
+| `query_norm_type` | — | `batchnorm` | `rmsnorm, batchnorm, layernorm` | 小 batch 時 batchnorm 統計量會抖動，更新階段分支固定 eval 模式 |
+| `router_sharing` | — | `independent` | `independent, shared` | 各鏈步是否用獨立路由器 |
+| `routing_window` / `window_fusion_alpha` | `W` / `α` | `1` / `0.0` | `1,4,8,16` / `0,0.25,0.5` | 因果視窗，預設關閉 |
+| `inner_residual` | — | `true` | `true, false` | §2.3 |
+| `residual_scale_mode` / `residual_lambda` | `γ_t` / `λ` | `inv_sqrt_c` / `1.0` | `inv_sqrt_c, none, learnable` | §2.3 |
+| `n_shared_neurons` | `M` | `0` | `0, 32, 64` | 共享密集專家寬度，未使用 |
+| `bank_bias_mode` | `β` | `learnable` | `learnable, none` | 各 Bank 的可學習分數偏置 |
+| `use_homogeneous_batching` | — | `true` | `true, false` | §2.6 |
+| `use_activation_checkpointing` | — | `false` | — | 單層掛載不需要；多層或大 batch 才開 |
+
+### 3.3 Bank 成長（階段 4 才會用到）
+
+| 變數 | 符號 | 現行預設 | 規格原定範圍 | 說明 |
+|---|---|---|---|---|
+| `max_total_experts` | `N_max` | `65536` | `16384, 32768, 65536` | 單層專家數硬上限；超過須 `allow_large_memory: true` |
+| `max_banks` | `B_max` | `12` | `8, 12` | Bank 數上限 |
+| `new_bank_key_init` | — | `query_kmeans` | `query_kmeans, query_sample, random` | §2.7 第 1 步 |
+| `new_bank_v_init` | — | `zero` | `zero, small_normal` | §2.7 第 2 步 |
+| `init_bias_margin` | `δ_β` | `0.1` | `0.0, 0.1, 0.25` | **現行實作的方向是「低於」門檻**（§2.7 差異） |
+| `base_bank_freeze_on_grow` | — | `true` | `true, false` | §2.7 第 4 步 |
+| *（未移植）* `growth_policy`、`growth_tile_side`、`grow_every_n_batches`、`surprise_quantile`、`conflict_threshold` | — | — | 見 §2.8 | 僅存在於 dynamicn repo |
+
+### 3.4 資料與評測
+
+| 變數 | 現行預設 | 說明 |
+|---|---|---|
+| `data_dir`、`data_seed` | `data`、`20261201` | 固定資料協定（§4） |
+| `n_fewshot` | `5` | QA 提示的範例數 |
+| `max_new_tokens` | `16` | QA 貪婪解碼上限 |
+| `eval_batch_size` | `16`（yaml 設 64） | 生成評測批次 |
+| `eval_limit` | `None` | 每個資料集取前 N 筆（`None` = 全部） |
+| `eval_limit_intermediate` | `200` | 階段 3 中途量測點的子集大小；寫入前與最終點用完整資料集 |
+
+### 3.5 階段 2 暖身
+
+| 變數 | 現行預設 | 說明 |
+|---|---|---|
+| `seq_len`、`micro_batch_size`、`grad_accum_steps` | `512`、`8`、`2` | 每步 8192 token |
+| `warmup_steps`、`warmup_lr` | `3000`、`1e-3` | AdamW，cosine，`lr_warmup_ratio=0.05` |
+| `weight_decay`、`clip_grad` | `0.0`、`1.0` | |
+| `log_interval`、`val_batches` | `200`、`16` | 每 200 步評估背景 val loss 與路由 |
+
+### 3.6 階段 3 更新超參
+
+| 變數 | 現行預設 | 說明 |
+|---|---|---|
+| `fact_batch_size`、`update_steps_per_batch` | `8`、`4` | 1000 筆 → 125 批 × 4 步 = 500 步 |
+| `update_lr_full_ft` | `1e-5`（**健康工作點 1e-6**） | AdamW，骨幹 + 分支 |
+| `update_lr_lora` | `1e-4`（最佳點） | AdamW；`lora_rank=16`、`lora_alpha=32`、目標 `q_proj, v_proj` |
+| `update_lr_sparse` | `2.0` | SGD；`sparse_top_t=500`、`tfidf_background_batches=200` |
+| `update_lr_memory_adam` | `3e-4` | 診斷：只訓練分支，AdamW |
+| `update_lr_backbone_ft` | `1e-6` | 診斷：只訓練骨幹，分支凍結 |
+| `eval_every_facts` | `250` | 中途量測間隔 |
+
+### 3.7 門檻
+
+| 變數 | 現行預設 | 說明 |
+|---|---|---|
+| `gate_min_nq_f1` | `5.0` | 階段 1：NQ F1 ≥ 5，否則換更大骨幹 |
+| `gate_max_nq_f1_drop` | `1.0` | 階段 2b：NQ F1 下降 ≤ 1 個**點**（絕對值） |
+| `gate_min_effective_slots_pct` | `5.0` | 階段 2b：`exp(熵)/N` ≥ 5% |
+| `gate_max_top1pct_share` | `50.0` | 階段 2b：最忙 1% slot 佔存取 ≤ 50% |
+
+### 3.8 合法性斷言（`Config.validate()`）
+
+- 列舉欄位須在允許集合內；`mount_layer_indices` 非空且不重複；`query_dim` 為偶數。
+- `bank_grid_sides` 非空、每項 ≥ 2、Bank 數 ≤ `max_banks`。
+- `Σ m_b² ≤ min(max_total_experts, 65536)`；`allow_large_memory: true` 才能超過 65536（雲端用）。
+- `D_act % (C·h) == 0`，且 `k ≥ 1`，且 `Σ min(m_b, k) ≥ k`。
+- 4090 的 65536 上限來源：v1 估算 4 層 `N=262144` 時參數 1.07B，加 fp32 AdamW 狀態需 13–17 GB，且小語料易出現死專家。現行單層掛載已遠低於此，上限保留作防呆。
+
+---
+
+## 4. 固定資料協定
+
+由 `scripts/prepare_data.py` **只跑一次**凍結成 `data/*.jsonl` 與 `data/manifest.json`（每檔 sha256）。之後任何檔案被改動，腳本會拒絕執行。`manifest.json` 已進版控。已在 4090 實跑通過。
+
+| 檔案 | 來源 | 筆數 | 用途 |
+|---|---|---|---|
+| `triviaqa_new` | TriviaQA `rc.nocontext` validation | 1000 | 階段 3 起的新事實流 |
+| `triviaqa_probe` | 同上，不重疊 | 500 | 未寫入的對照（「probe」） |
+| `nq_heldout` | NQ-open validation | 1000 | 主要遺忘回測 |
+| `gsm8k_heldout` | GSM8K main test | 500 | 第二遺忘指標（NLL） |
+| `fewshot` | NQ-open train | 5 | QA 提示範例 |
+| `background_train` / `background_val` | DCLM-baseline 串流前段 | 20000 / 500 | 暖身、背景存取頻率、背景 val loss |
+
+抽樣種子 `data_seed=20261201`。
+
+**量測定義**：
+
+- **QA（NQ、TriviaQA）**：5-shot 閉卷，貪婪解碼，`max_new_tokens=16`，遇換行或 eos 即停；答案取第一行；SQuAD 式正規化（小寫、去標點與冠詞）後算 F1，對所有別名取最大值。以百分比表示。
+- **GSM8K**：提示 `Question: …\nAnswer:` 後接參考解答，計算解答 token 的平均 NLL。
+- **背景 loss**：固定的背景批次上的 next-token cross-entropy。
+- **寫入新事實**：格式 `Q: {問題}\nA: {答案}\n`，loss 只算答案 token，與評測提示結尾同形。
+- **增益（gain）**：以相對「寫入前同一批題目」的 F1 差值報告，**基準不是 0**：未寫入前 `triviaqa_new` 的 F1 已約 24.94。中途點只量已寫入的事實（均勻取樣最多 200 筆），最終點量全部 1000 筆並另報依寫入順序四等分的增益。
+- **配對信賴區間**：最終點對 NQ 與 probe 做逐題配對 bootstrap（2000 次），報 F1 變化的 95% 區間。
+- **`stop%` 與 `tok=`**：答案在 token 上限內自行結束的比例，與平均實際生成 token 數。
+
+**快取**：寫入前的量測只與 checkpoint、凍結資料、評測設定有關，存於 `results/before_cache_<hash>.json`（格式版本 3），所有方法與學習率掃描共用；`--no-before-cache` 可強制重量。
+
+---
+
+## 5. 階段、門檻與事先訂定的決策規則
+
+| 階段 | 內容 | 過關條件 | 狀態 |
+|---|---|---|---|
+| 1 基準 | 原模型的 NQ、TriviaQA、GSM8K | NQ F1 ≥ 5 | **通過**（11.05） |
+| 2a 掛載 | 並聯掛載後重測 | logits 最大差 = 0 且三項指標不變 | **通過** |
+| 2b 暖身 | 背景語料暖身基底 Bank | 背景 val loss 不高於基準；路由未崩潰；NQ F1 降 ≤ 1 點 | **通過**（餘裕小，§7） |
+| 3 baseline | full FT、LoRA、靜態 sparse memory | 見下 | 首輪跑完；**閘門未定** |
+| 4 動態 Bank | 新事實寫入新 Bank，舊 Bank 凍結 | 同學習量下遺忘小於靜態 | **未開始** |
+| 5 消融 | C=2、成長策略、bias 校準 | — | 未開始 |
+
+**階段 2b 路由崩潰門檻**（取代 v1 的「slot 使用率 ≥ 50%」）：每個掛載層的有效 slot 比例（`exp(存取分佈的熵)/N`）≥ 5%，且最忙 1% slot 的存取佔比 ≤ 50%。slot 使用率只記錄、不當門檻——它是聯集，隨 token 數上升（實測 34.3% → 59.4%），且並聯分支裡沒用到的 slot 是空位，不是浪費。這兩條線是在看到實跑數字**之前**訂的，**不因結果調整**；沒過的處理是改 query norm 或加 load balance 後重跑暖身，不是改線。
+
+**階段 3 比較規則**：
+
+- 遺忘只能在**學習量相同**時比較，而增益對學習率不單調（§7）。每個方法只取「最終增益達峰值那個學習率以下」的點（healthy branch），在目標增益（預設 +3、+10、+20）上線性內插；兩點沒有包夾目標就不給數字，**不外推**；三個方法沒有共同達到的目標時，結果是 `UNDETERMINED`，不是 PASS 或 FAIL。
+- 遺忘指標：**GSM8K NLL 增量為主**（500 題、多 token，雜訊小）；NQ 下降為輔，必須附配對信賴區間，區間不含 0 才算可偵測。
+- **LoRA 止損線（已觸發）**：最終增益沒超過 +8，或 probe F1 掉超過 5 點，即宣告其學習量上限，不再動第二個軸（不改 rank、不加目標層）。
+- **待辦**：原本的「遺忘排序 full FT ≥ LoRA ≥ sparse」閘門在現行協定下無解，需改寫為「基準建立」（列出各方法的健康工作點，排序降為觀察項）。這是改 spec，須升版（v3.2）並事先寫明，不能看了結果再降標準。
+
+---
+
+## 6. 已知問題與風險（依優先序）
+
+**P1 — `add_bank` 的偏置校準讓新 Bank 永遠選不進 Top-k（已驗證，階段 4 阻礙）**
+
+- 機制：分數偏置的 worst-case 下限（§2.7）保證校準批次的每個位置新 Bank 都排不進前 k；沒被選中的專家不會收到梯度，`bank_bias` 也沒有梯度（選取本身不可微），所以新 Bank **永遠不會被訓練**。
+- 驗證（CPU，合成高斯資料，d=64、`[16]` 加 `[8]`、C=2，3 個 seed）：新 Bank 在新資料與舊資料上被選中的比例，**無校準為 0.14–0.33、0.21–0.28；經任何校準後為 0.000**（校準用新資料、舊資料、或「子鍵用新資料、偏置用舊資料」皆如此，後者偶有 0.001）。
+- 根因是一個取捨：softmax 在選中的 k 個專家間共享歸一化，所以新 Bank 即使 `w_up=0`（自身輸出為零）只要搶到名額，就會改變其他名額的權重 → 舊輸入輸出改變。要「掛載零衝擊」就得壓住新 Bank，要「可訓練」就得讓它搶得到名額，兩者目前互斥。
+- 候選解（**皆未實測**）：(a) 新 Bank 用獨立的 softmax 與獨立的權重，與基底分開歸一化，這樣 `w_up=0` 就真的不影響舊輸出，路由可以不受限制；(b) 不要求逐位元恆等，改為容許小誤差並限制新 Bank 在舊資料上的路由佔比；(c) 偏置校準只用舊資料並放寬為分位數而非 worst-case。合成隨機資料無法區分 (c) 是否有效，需真實資料。
+- 為何現有測試沒抓到：`test_add_bank_identity` 只驗證「對舊輸入輸出不變」，沒有驗證「新 Bank 能被選中」。
+
+**P2 — `growth_controller` 與 Stage 4 編排尚未移植**：只存在於 dynamicn repo（含簡化，§2.8）。
+
+**P3 — sparse 寫入失敗的原因未明**：H1（寫入規則）或 H2（掛載點／讀出路徑）。H2 的依據：分支只在第 12 層，下游 12 層從未被訓練去讀這條通道；暖身時分支對 loss 幾乎沒貢獻（3.1779 → 3.1659）。H2 是推測。已排除「讀寫 slot 不匹配」：`hit_eval` 20.2% ≈ `hit_bare` 19.9%。
+
+**P4 — 路由集中度餘裕只有 1.7 個百分點**（有效 slot 6.7% 對 5%），且兩條線相關（851 個 slot 吃掉一半存取）。換 query norm 或加 load balance 時，這是第一個要看的數字。
+
+**P5 — 測量雜訊**：NQ 1000 題，F1 標準誤約 1 個點（相對基準 11.05 約 9%），NQ 下降 10% 以內分不出和 0。首輪 run 沒有配對區間。另外 NQ 與 GSM8K 在 full FT 3e-7 反而變好，可能是格式適應（簡短答案加換行），不是知識變多。
+
+**P6 — 評測速度未解釋**：完整點從 28 分鐘降到 6.2 分鐘（提早停止、子集、快取、大批次）。full FT 1e-6 最終點 860 秒的原因**未證實**（`stop%` 在壞模型上也是 100%，不能解釋；`tok=` 欄位是事後加的，那批 run 沒有）。
+
+**P7 — 診斷腳本會誤導**：`diagnose_sparse.py` 的步長探測每個學習率只走 4 批、從 checkpoint 重來，看不到累積漂移，曾導致錯誤的「步長問題」判定。**不要用它挑學習率**；其中的 slot 重疊（B 段）仍有效。
+
+**P8 — dtype 差異**：階段 2 用 bf16（NQ 10.75），階段 3 強制 fp32（NQ 11.05）。兩者的「寫入前」數字不可混用。
+
+**P9 — 協定的鑑別力**：1000 筆事實的單次流中，full FT 在低學習率幾乎不忘，沒有可超越的空間。階段 4 若要有意義，可能需要拉長事實流（協定變更，須升 spec 版本並重新凍結資料與基準）。
+
+---
+
+## 7. 實測結果
+
+### 階段 1、2
+
+- 基準（fp32）：NQ F1 11.05、TriviaQA probe 28.13、GSM8K NLL 0.7334、`triviaqa_new` 寫入前 F1 24.94。bf16 時 NQ 為 10.69。
+- 階段 2b：背景 val loss 3.1779 → 3.1659，NQ F1 10.69 → 10.75；路由（262,144 token）：有效 slot 6.7%、前 1% slot 佔 44.3%、slot 使用率 44.0%、851 個 slot 覆蓋一半存取。
+
+### 階段 3（1000 筆事實，最終點，增益與寫入前同題比較）
+
+**full FT**（骨幹 + 分支，AdamW）
+
+| lr | 增益 | NQ 下降 | GSM8K NLL（基準 0.7334） | 備註 |
+|---|---|---|---|---|
+| 3e-7 | +8.69 | −0.4% | 0.7157 | 四等分 +6.4/+10.8/+9.1/+8.5 |
+| 5e-7 | +14.35 | 4.0% | 0.7189 | +11.7/+15.6/+15.5/+14.6 |
+| **1e-6** | **+23.80** | 8.4% | 0.7361 | +18.0/+25.2/+26.8/+25.2；**工作點** |
+| 3e-6 | +10.83 | 60.5% | 0.9116 | 中途曾達約 +41，後段崩壞 |
+| 1e-5 | −13.80 | 92.6% | 1.2245 | 四等分 −17.4/−16.8/−15.0/−6.0 |
+
+**LoRA**（rank 16，q/v）
+
+| 設定 | 增益 | NQ 下降 | GSM8K NLL |
+|---|---|---|---|
+| lr 3e-5 | +1.21 | 8.0% | 0.7543 |
+| **lr 1e-4（最佳）** | **+3.59** | 14.3% | 0.8627 |
+| lr 3e-4 | −0.96 | 46.6% | 0.9848 |
+| lr 1e-3 | −23.41 | 98.4% | 6.3431 |
+| lr 1e-4，8 步 | −3.48 | 42.9% | 0.9182 |
+| lr 1e-4，16 步 | −20.92 | 89.1% | 1.6498 |
+
+**sparse memory**（top-500，SGD）
+
+| lr | 增益 | NQ 下降 | GSM8K NLL |
+|---|---|---|---|
+| 2 | −0.21 | 0.5% | 0.7316 |
+| 10 | +0.27 | 0.4% | 0.7311 |
+| 30 | −0.57 | 4.7% | 0.7322 |
+| 100 | −5.48 | 19.7% | 0.7654 |
+| 300 | −14.40 | 65.4% | 2.1318 |
+
+同增益內插（NQ 下降 %）：LoRA 在 +3 為 12.7%；full FT 在 +10 為 0.6%、+20 為 6.6%；sparse 無任何目標被包夾。
+
+### 結論
+
+1. full FT 在低學習率學得最多、遺忘近零，**與 Meta 的先驗相反**；Meta 的 full FT 遺忘 89% 對應高學習率那一端（我們的 1e-5 是 92.6%）。**遺忘數字取決於學習率，不能比單點。**
+2. 增益對學習率**不單調**（先學進去再被覆蓋）。
+3. LoRA 兩個軸（學習率、步數）都是單調天花板：學習量上限約 +3.6。
+4. 靜態 sparse 在任何學習率都沒有「有增益又不傷模型」的區間。
+5. 以首輪數據，三方法沒有共同可比的增益區間，排序閘門只能是 UNDETERMINED。
+
+---
+
+## 8. 方法論教訓
+
+- 資料沒有訊號時，任何架構比較都無意義（v1）。
+- 「新知識 F1」不能把未寫入的事實混進去量，否則下降與學習無關。
+- 單批診斷看不到累積更新；以診斷選超參會誤導（P7）。
+- 遺忘要比同學習量；要事先訂定規則，看了結果再調門檻等於沒有門檻。
+- NQ 雜訊大，遺忘結論要附配對區間，並以低雜訊的 GSM8K NLL 為主。
+- `stop%` 只證明答案有結束，不證明答案正確或長度；速度數字必須綁模型狀態。
+- 單元測試要覆蓋「想要的行為」而不只是「不要壞的行為」：`add_bank` 的恆等測試通過，卻漏掉了「新 Bank 不可訓練」。
+
+---
+
+## 9. 待辦與決策樹
+
+**待在 4090 實跑**（一次一支，GPU 上不要同時跑兩支；拉到最新版後第一支會重量快取，約 6 分鐘，確認 before 仍是 24.94 / 11.05 / 28.13 / 0.7334）：
+
+```
+memory_adam  : update_lr_memory_adam = 1.0e-4, 1.0e-3
+backbone_ft  : update_lr_backbone_ft = 3.0e-7, 1.0e-6
+full_ft      : update_lr_full_ft     = 3.0e-7, 1.0e-6   （補信賴區間，tag 加 -ci）
+最後          : ./run.sh scripts/compare_stage3.py
+```
+
+**判讀（事先訂定）**：
+
+| 結果 | 結論 | 下一步 |
+|---|---|---|
+| `memory_adam` 增益 ≥ +3 | 分支存得下，問題在 sparse 的寫入規則（H1） | 改寫入規則（如 Adam 加遮罩、更多 slot），再回到階段 3 |
+| `memory_adam` 仍學不進去 | 瓶頸是掛載點與讀出路徑（H2） | **階段 4 不能直接開始**；先重新設計掛載（多層、更早的層、讓下游層學會讀取分支） |
+| `backbone_ft` 與 `full_ft` 同學習率相近 | 分支對 full FT 沒貢獻 | 結論乾淨：full FT 成績全來自骨幹 |
+| `backbone_ft` 明顯較差 | 分支有貢獻 | 看是增益或遺忘的差異 |
+
+**之後**：修 P1 → 移植 `growth_controller` → 重新設計階段 4 的比較與贏的標準（P9）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
+
+---
+
+## 10. 程式碼地圖與操作
+
+### 10.1 目錄
+
+| 路徑 | 用途 |
+|---|---|
+| `spec/come_spec_v3.md` | 實驗規格（規範性） |
+| `configs/qwen05b_4090.yaml` | 預設：單 Bank、C=1（靜態 sparse memory 基礎設定） |
+| `configs/qwen05b_4090_c2.yaml` | 消融：C=2（未跑） |
+| `configs/qwen15b_4090.yaml` | 階段 1 NQ 門檻過不了時的備用骨幹 |
+| `src/config.py` | `Config`、型別轉換、合法性斷言 |
+| `src/backbone.py` | 載入骨幹；dry-run 用隨機小 Qwen2 與 byte tokenizer |
+| `src/parallel_mount.py` | 並聯掛載、凍結骨幹、分支開關與存取 |
+| `src/dynamic_bank_pool.py` | `ExpertBank`、`DynamicCoEPEERLayer`、精確全域 Top-k、`add_bank` |
+| `src/bank_initializer.py` | `add_bank` 的冷啟動（播種、歸零、偏置校準） |
+| `src/routing_utils.py` | 因果視窗、query norm |
+| `src/data.py` | 固定資料協定、sha256 驗證、LM 批次串流、提示格式 |
+| `src/evaluate.py` | QA F1、GSM8K NLL、背景 loss、路由計數與集中度、配對 bootstrap |
+| `src/continual.py` | 階段 3：事實批次、LoRA、TF-IDF slot 選擇、梯度遮罩、各方法設定 |
+| `src/runlog.py` | CLI 與結果寫入（dry-run 只寫 `dry_run.jsonl`） |
+| `scripts/prepare_data.py` | 一次性凍結資料 |
+| `scripts/eval_baseline.py` | 階段 1 |
+| `scripts/mount_and_warmup.py` | 階段 2 |
+| `scripts/routing_report.py` | 從既有 checkpoint 重算路由集中度與門檻 |
+| `scripts/continual_update.py` | 階段 3：以一種方法寫入事實流 |
+| `scripts/compare_stage3.py` | 階段 3 彙總、healthy branch、同增益內插 |
+| `scripts/diagnose_sparse.py` | sparse 診斷（慎用，見 P7） |
+| `tests/` | 44 個單元測試 |
+| `run.sh` | 啟動器（設 `USE_TF=0`、`PYTHONUNBUFFERED=1`） |
+
+### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
+
+```bash
+./run.sh -m pytest -q tests                                  # 應為 44 passed
+./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
+./run.sh scripts/eval_baseline.py                            # 階段 1
+./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
+./run.sh scripts/routing_report.py checkpoints/qwen05b_base_warmup.pt
+./run.sh scripts/continual_update.py --method full_ft --override update_lr_full_ft=1.0e-6 --tag lr1e-6
+./run.sh scripts/compare_stage3.py [--targets 3,10,20]
+```
+
+所有腳本都支援 `--dry-run`（隨機小模型、合成資料、CPU 數秒內跑完，只驗證程式路徑，數值無意義）與 `--override key=value`。方法選項：`full_ft`、`lora`、`sparse_memory`、`memory_adam`、`backbone_ft`；掃描時用 `--tag` 區分 run。
+
+### 10.3 產物與慣例
+
+- `results/runs.jsonl`：正式結果；`results/dry_run.jsonl`：dry-run；`results/before_cache_*.json`：寫入前快取（皆不進版控）。
+- `checkpoints/<run_id>_warmup.pt`：分支權重、每 slot 背景存取次數、config（不進版控）。
+- 腳本在門檻未過時以 exit code 2 結束；dry-run 一律以 0 結束。
+- 開發機（Windows）的 `.venv` 是 CPU 版 torch，只用於測試與 dry-run；4090 機器需自行安裝 CUDA 版。
+- 推送 GitHub 時要用 `ufocash16785` 帳號；Windows 認證管理員曾快取錯誤帳號造成 403，清除快取憑證後重推即可。
+
+### 10.4 其他 repo
+
+| repo | 狀態 | 可取用 |
+|---|---|---|
+| `ufocash16785/dynamicn` | 唯讀參考 | `src/growth_controller.py`（成長觸發）、`scripts/train_dynamic_stage4.py`（階段 4 編排草稿，依賴舊骨幹，需重寫） |
+| `ufocash16785/coepeer` | 已停用 | 無；僅留作 v1 歷史 |
+
+---
+
+## 11. 已淘汰項目（不要再找，也不要再用）
+
+| 項目 | 淘汰原因 |
+|---|---|
+| 從頭訓練的 GPT-lite（d=512、8 層、vocab 32000）與 `ffn_type ∈ {dense, moe, coe, peer, coe_peer}` 統一骨幹 | v1 Stage 0 無資訊量；預訓練模型才有舊知識可忘 |
+| 粗粒度 MoE／CoE 對照層、對齊 `ZihanWang314/coe` 與 `lucidrains/PEER-pytorch` 的設計 | 本專案自行實作 PEER，不依賴也不比對這兩個 repo |
+| 合成多跳推理資料、TinyStories / FineWeb-Edu 混合語料 | 改用固定公開協定（TriviaQA / NQ / GSM8K / DCLM） |
+| v1 漏斗掃描（Stage 0–3、Tier 1A / 1B、N × C 網格、seed 規劃、75–100 GPU-hr 預算） | 由 §5 的階段取代 |
+| v1 Promotion Gate 與放大到 `facebookresearch/memory` 373M（Lingua） | 擱置；未列入現行計畫 |
+| v1 `RoutingHealthCallback`（使用率 < 50% 或 Jaccard > 0.85 止損） | 由 §5 的路由崩潰門檻取代 |
+| v1 單一固定網格設定 `n_experts`、N = 262144 與 `phase2_cloud` 雲端設定 | 由 `bank_grid_sides` 取代（單一 Bank `[256]` 是特例） |
+| v1 相對激活比分數 `(f_new+ε)/(f_base+ε)`、`sparse_update_ratio ρ`、`update_scope`、`selection_metric` | 現行 baseline 用 TF-IDF 與 `top_t` |
+| `expert_dim > 1`（微專家隱藏神經元數） | 未實作，只做單神經元 |
+| v2 的 Stage 4A / 4B / 4C（20 輪、依賴 v1 的 `N=4096` checkpoint） | 需依 §9 重新設計 |
+| `use_torch_compile` | 未實作 |
+
+---
+
+## 12. 參考文獻
+
+1. He, X. O. (2024). Mixture of A Million Experts (PEER). arXiv:2407.04153.
+2. Wang, Z. et al. (2025). Chain-of-Experts. arXiv:2506.18945.
+3. Berges, V. et al. (2024). Memory Layers at Scale. arXiv:2412.09764.
+4. Lin, J. et al. (2025). Continual Learning via Sparse Memory Finetuning. arXiv:2510.15103.（TriviaQA → NQ 協定、TF-IDF slot 選擇；其 1.3B 預訓練模型數字**不可**與本專案併排）
+5. Goyal, S. et al. (2026). Improving Sparse Memory Finetuning. arXiv:2604.05248.（Qwen2.5-0.5B 改裝；本專案改用並聯掛載而非替換 FFN）
+6. arXiv:2605.03229. Sparse Memory Finetuning as a Low-Forgetting Alternative to LoRA and Full Finetuning.

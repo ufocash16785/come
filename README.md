@@ -4,7 +4,7 @@
 用固定的公開資料協定（TriviaQA 新知識流 → NaturalQuestions / GSM8K 遺忘回測）
 研究持續學習時的「學得進去」與「不忘記」之間的取捨。
 
-完整設計見 [spec/come_spec_v3.md](spec/come_spec_v3.md)。本 repo 目前實作到階段 3。
+完整設計見 [spec/come_spec_v3.md](spec/come_spec_v3.md)；**接手請先讀 [notes/handover.md](notes/handover.md)**。本 repo 目前實作到階段 3。
 
 ## 與前兩個 repo 的關係
 
@@ -18,7 +18,7 @@
 
 ```
 spec/come_spec_v3.md          實驗規格
-notes/                       研究筆記（已實測、推論、未答問題的整理）
+notes/handover.md           交接文件：架構與參數定義、狀態、已知問題、待辦（接手請先讀）
 configs/
   qwen05b_4090.yaml           預設：單 Bank、C=1（靜態 sparse memory 基礎設定）
   qwen05b_4090_c2.yaml        消融：C=2 鏈
