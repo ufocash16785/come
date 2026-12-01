@@ -54,11 +54,25 @@ def encode_fact(tok: TokenizerAdapter, fact: dict, fewshot: Optional[List[dict]]
     return prompt + answer, len(prompt)
 
 
+def mixed_shots(fewshot: List[dict], first_index: int, n: int, counts=(0, 2, 5)) -> List[List[dict]]:
+    """Per-fact shot lists for cfg.write_shots_mix: the fact at global stream
+    index i is written with the first counts[i % len(counts)] shots (0 = no
+    examples), so every prompt style appears equally often and the choice is
+    a function of the stream position only (frozen, no RNG)."""
+    return [fewshot[: min(counts[(first_index + j) % len(counts)], len(fewshot))] for j in range(n)]
+
+
 def make_fact_batch(
-    tok: TokenizerAdapter, facts: List[dict], device, fewshot: Optional[List[dict]] = None
+    tok: TokenizerAdapter, facts: List[dict], device, fewshot: Optional[List[dict]] = None,
+    shots_per_fact: Optional[List[List[dict]]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Right-padded batch; the loss covers answer tokens only."""
-    enc = [encode_fact(tok, f, fewshot) for f in facts]
+    """Right-padded batch; the loss covers answer tokens only. `shots_per_fact`
+    (one shot list per fact) overrides `fewshot`."""
+    if shots_per_fact is not None:
+        assert len(shots_per_fact) == len(facts)
+        enc = [encode_fact(tok, f, s) for f, s in zip(facts, shots_per_fact)]
+    else:
+        enc = [encode_fact(tok, f, fewshot) for f in facts]
     width = max(len(ids) for ids, _ in enc)
     ids = torch.full((len(enc), width), tok.pad_token_id, dtype=torch.long)
     mask = torch.zeros((len(enc), width), dtype=torch.long)

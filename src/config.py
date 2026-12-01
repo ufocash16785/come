@@ -110,6 +110,9 @@ class Config:
     update_lr_sparse_adam: float = 3e-3
     # write the stream facts inside the 5-shot evaluation prompt instead of the bare `Q: ..\nA:` form
     write_fewshot: bool = False
+    # write each fact with 0, 2 or 5 shots in turn (needs write_fewshot=true); tests whether storage
+    # that was written in one prompt style is readable in the others
+    write_shots_mix: bool = False
     sparse_df_source: str = "background"
     tfidf_background_batches: int = 200
     eval_every_facts: int = 250
@@ -179,6 +182,7 @@ class Config:
         assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
         assert self.memory_adam_scope in {"all", "values"}
         assert self.sparse_df_source in {"background", "stream"}
+        assert not self.write_shots_mix or self.write_fewshot, "write_shots_mix requires write_fewshot=true"
         self.init_total_experts = sum(m * m for m in self.bank_grid_sides)
         cap = self.max_total_experts if self.allow_large_memory else min(
             self.max_total_experts, MAX_EXPERTS_4090

@@ -34,6 +34,7 @@ from continual import (
     fact_loss,
     make_fact_batch,
     mask_slot_gradients,
+    mixed_shots,
     setup_method,
     stream_document_frequency,
     tfidf_top_slots,
@@ -251,7 +252,9 @@ def main() -> int:
         return point
 
     for start in range(0, len(facts), cfg.fact_batch_size):
-        batch = make_fact_batch(tok, facts[start : start + cfg.fact_batch_size], device, write_shots)
+        fact_chunk = facts[start : start + cfg.fact_batch_size]
+        per_fact = mixed_shots(write_shots, start, len(fact_chunk)) if cfg.write_shots_mix else None
+        batch = make_fact_batch(tok, fact_chunk, device, write_shots, per_fact)
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}

@@ -270,3 +270,16 @@ def test_write_fewshot_batches_match_the_eval_prompt_and_label_only_the_answer()
     answer_bare = bare["labels"][0][bare["labels"][0] != -100].tolist()
     answer_ctx = ctx["labels"][0][ctx["labels"][0] != -100].tolist()
     assert answer_bare == answer_ctx and len(answer_ctx) == n - len(prompt)
+
+
+def test_mixed_shots_cycle_by_stream_position_and_label_only_answers():
+    from continual import mixed_shots
+
+    shots = [{"question": f"q{i}?", "answers": [f"a{i}"]} for i in range(5)]
+    got = mixed_shots(shots, first_index=2, n=4)  # stream positions 2,3,4,5 -> counts 5,0,2,5
+    assert [len(g) for g in got] == [5, 0, 2, 5]
+    cfg, model, tok, device, mounted = _setup()
+    batch = make_fact_batch(tok, FACTS, device, shots_per_fact=mixed_shots(shots, 1, 2))  # counts 2, 5
+    assert batch["input_ids"].shape[0] == 2
+    assert (batch["labels"][:, 0] == -100).all()  # prompt start is never scored
+    assert (batch["labels"] != -100).any(dim=1).all()  # every fact still has scored answer tokens
