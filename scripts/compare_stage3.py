@@ -43,7 +43,7 @@ def main() -> int:
         print(
             f"{run_id:34s} {r['method']:14s} {r['trainable_params'] / 1e6:9.2f} "
             f"{b['triviaqa_new']['f1']:6.2f}->{fin['new_f1']:6.2f} "
-            f"{fin['new_f1'] - b['triviaqa_new']['f1']:+6.2f} "
+            f"{fin['new_f1_gain']:+6.2f} "
             f"{b['nq']['f1']:6.2f}->{fin['nq_f1']:6.2f} "
             f"{(f'{drop:.1f}' if drop is not None else 'n/a'):>9s} "
             f"{b['gsm8k']['nll']:7.4f}->{fin['gsm8k_nll']:7.4f}"

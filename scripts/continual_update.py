@@ -41,14 +41,32 @@ from parallel_mount import load_memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
 
-def measure(model, tok, device, protocol, cfg, limit=None) -> dict:
+def measure(model, tok, device, protocol, cfg, limit=None, new_idx=None) -> dict:
+    """Forgetting probes (NQ / TriviaQA-probe / GSM8K, capped at `limit`)
+    plus the written-fact set: all of triviaqa_new, or just `new_idx`."""
     t0 = time.time()
     m = eval_all(model, tok, device, protocol, cfg, limit)
+    facts = protocol["triviaqa_new"]
+    if new_idx is not None:
+        facts = [facts[i] for i in new_idx]
     m["triviaqa_new"] = eval_qa(
-        model, tok, device, protocol["triviaqa_new"], protocol["fewshot"][: cfg.n_fewshot], cfg, limit
+        model, tok, device, facts, protocol["fewshot"][: cfg.n_fewshot], cfg,
+        limit=len(facts) if new_idx is not None else None, per_example=True,
     )
     m["eval_seconds"] = round(time.time() - t0, 1)
     return m
+
+
+def spread(n_pool: int, n_pick) -> list:
+    """Up to `n_pick` indices evenly spaced over range(n_pool): covers the
+    earliest and the most recent facts alike."""
+    if n_pick is None or n_pick >= n_pool:
+        return list(range(n_pool))
+    return sorted({(i * n_pool) // n_pick for i in range(n_pick)})
+
+
+def mean(xs) -> float:
+    return sum(xs) / max(len(xs), 1)
 
 
 def before_cache_path(ckpt_path: Path, protocol, cfg) -> Path:
@@ -58,6 +76,7 @@ def before_cache_path(ckpt_path: Path, protocol, cfg) -> Path:
     h = hashlib.sha256()
     h.update(sha256_file(ckpt_path).encode())
     key = {
+        "version": 2,
         "files": {k: v["sha256"] for k, v in protocol["_manifest"]["files"].items()},
         "backbone": cfg.backbone_name,
         "dtype": cfg.backbone_dtype,
@@ -115,7 +134,7 @@ def main() -> int:
         print(f"[stage3] reusing pre-write metrics from {cache.name}")
     else:
         before = measure(model, tok, device, protocol, cfg)
-        before_sub = measure(model, tok, device, protocol, cfg, sub) if sub is not None else before
+        before_sub = eval_all(model, tok, device, protocol, cfg, sub) if sub is not None else before
         if cache is not None:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps({"before": before, "before_sub": before_sub}), encoding="utf-8")
@@ -138,19 +157,30 @@ def main() -> int:
     touched = {idx: torch.zeros(w.memory.total_experts, dtype=torch.bool) for idx, w in mounted.items()}
     curve, next_eval, t0 = [], cfg.eval_every_facts, time.time()
 
+    before_pe = before["triviaqa_new"]["per_example_f1"]
+
     def record(facts_seen: int, last_loss: float, final: bool) -> dict:
-        # mid-stream points use a fixed subset and are compared against the
-        # pre-write numbers on that same subset; before/final use everything
+        # Mid-stream: forgetting probes on a fixed subset (vs the pre-write
+        # numbers on that subset) and the written-fact F1 on facts ALREADY
+        # SEEN only -- unseen facts behave like the probe set and would
+        # otherwise drag "new F1" down for reasons unrelated to learning.
+        # Final point: everything, in full.
         limit = None if final else sub
         ref = before if limit is None else before_sub
-        m = measure(model, tok, device, protocol, cfg, limit)
+        new_idx = None if final else spread(min(facts_seen, len(before_pe)), sub)
+        m = measure(model, tok, device, protocol, cfg, limit, new_idx)
+        pe = m["triviaqa_new"].pop("per_example_f1")
+        idx = new_idx if new_idx is not None else list(range(len(pe)))
+        ref_new = mean([before_pe[i] for i in idx])
         nq0 = ref["nq"]["f1"]
         point = {
             "facts_seen": facts_seen,
             "full_eval": limit is None,
             "last_loss": last_loss,
             "new_f1": m["triviaqa_new"]["f1"],
-            "new_f1_gain": m["triviaqa_new"]["f1"] - ref["triviaqa_new"]["f1"],
+            "new_f1_before_same_facts": ref_new,
+            "new_f1_gain": m["triviaqa_new"]["f1"] - ref_new,
+            "new_facts_evaluated": len(idx),
             "nq_f1": m["nq"]["f1"],
             "nq_drop_pct": 100.0 * (nq0 - m["nq"]["f1"]) / nq0 if nq0 > 0 else None,
             "probe_f1": m["triviaqa"]["f1"],
@@ -158,9 +188,23 @@ def main() -> int:
             "elapsed_s": round(time.time() - t0, 1),
             "metrics": m,
         }
+        if final:
+            # retention along the stream: gain on each quarter of the facts, in
+            # write order. Early quarters far below late ones = the method
+            # overwrote what it had just learned.
+            q = max(len(pe) // 4, 1)
+            point["new_f1_gain_by_stream_quarter"] = [
+                mean(pe[a : a + q]) - mean(before_pe[a : a + q]) for a in range(0, q * 4, q) if a < len(pe)
+            ]
         curve.append(point)
-        scope = "full" if limit is None else f"first {limit}/set"
-        print(line(f"[stage3:{args.method}] facts={facts_seen}", m) + f" [{scope}, {m['eval_seconds']}s]")
+        scope = "full" if limit is None else f"{len(idx)} seen facts, first {limit}/probe set"
+        print(
+            line(f"[stage3:{args.method}] facts={facts_seen}", m)
+            + f" gain={point['new_f1_gain']:+.2f} [{scope}, {m['eval_seconds']}s]"
+        )
+        if final:
+            quarters = " ".join(f"{g:+.1f}" for g in point["new_f1_gain_by_stream_quarter"])
+            print(f"[stage3:{args.method}] new-fact gain by stream quarter (early -> late): {quarters}")
         return point
 
     for start in range(0, len(facts), cfg.fact_batch_size):

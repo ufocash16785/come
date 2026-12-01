@@ -75,6 +75,7 @@ def _limit(examples: List[dict], cfg: Config, limit: Optional[int] = None) -> Li
 def eval_qa(
     model, tok: TokenizerAdapter, device, examples: List[dict], fewshot: List[dict], cfg: Config,
     limit: Optional[int] = None,
+    per_example: bool = False,
 ) -> Dict[str, float]:
     """5-shot closed-book QA, greedy decode, answer = first generated line.
     Returns F1/EM in percent.
@@ -88,6 +89,7 @@ def eval_qa(
     prompts = [tok.encode(build_qa_prompt(fewshot, ex["question"]))[-MAX_PROMPT_TOKENS:] for ex in examples]
     order = sorted(range(len(examples)), key=lambda i: len(prompts[i]))
     f1_sum = em_sum = 0.0
+    f1_each = [0.0] * len(examples)
     for start in range(0, len(order), cfg.eval_batch_size):
         idxs = order[start : start + cfg.eval_batch_size]
         ids, mask = _pad([prompts[i] for i in idxs], tok.pad_token_id, left=True, device=device)
@@ -103,9 +105,13 @@ def eval_qa(
             text = tok.decode(row).strip().split("\n")[0].strip()
             f1, em = best_f1_em(text, examples[i]["answers"])
             f1_sum += f1
+            f1_each[i] = 100.0 * f1
             em_sum += em
     n = max(len(examples), 1)
-    return {"f1": 100.0 * f1_sum / n, "em": 100.0 * em_sum / n, "n": len(examples)}
+    out = {"f1": 100.0 * f1_sum / n, "em": 100.0 * em_sum / n, "n": len(examples)}
+    if per_example:
+        out["per_example_f1"] = f1_each  # in the order of `examples`
+    return out
 
 
 @torch.no_grad()

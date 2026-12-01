@@ -123,3 +123,11 @@ def test_full_ft_trains_everything():
     params, _ = setup_method(model, mounted, cfg, "full_ft")
     assert all(p.requires_grad for p in model.parameters())
     assert len(params) == len(list(model.parameters()))
+
+
+def test_spread_covers_early_and_late_seen_facts():
+    from continual_update import spread
+
+    assert spread(5, None) == [0, 1, 2, 3, 4] and spread(5, 10) == [0, 1, 2, 3, 4]
+    idx = spread(256, 200)
+    assert len(idx) == 200 and idx[0] == 0 and idx[-1] >= 250 and idx == sorted(set(idx))
