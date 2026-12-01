@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 56 個通過） |
+| 文件日期 | 2026-12-01（內容對應到 commit `8caa0c7` 之後的一筆文件更新，測試 56 個通過；換機接手請先讀 §13） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -544,7 +544,21 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 - 開發機（Windows）的 `.venv` 是 CPU 版 torch，只用於測試與 dry-run；4090 機器需自行安裝 CUDA 版。
 - 推送 GitHub 時要用 `ufocash16785` 帳號；Windows 認證管理員曾快取錯誤帳號造成 403，清除快取憑證後重推即可。
 
-### 10.4 其他 repo
+### 10.4 在新的開發機上重建環境（Windows，CPU 即可）
+
+```
+git clone https://github.com/ufocash16785/come.git
+cd come
+python -m venv .venv
+.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+.venv\Scripts\python -m pip install transformers datasets numpy pyyaml pytest
+.venv\Scripts\python -m pytest -q tests                                   # 應為 56 passed
+.venv\Scripts\python scripts/overfit_probe.py --method memory_adam --dry-run
+```
+
+不進版控、所以新機器上**不會有**的東西：`data/*.jsonl`（只有 `data/manifest.json` 在 repo）、`checkpoints/`、`results/*.jsonl`、寫入前快取。它們都在 4090 機器上；開發機只做測試與 dry-run，不需要它們。前一台開發機用的是 torch 2.15（CPU）、transformers 5.24.1。
+
+### 10.5 其他 repo
 
 | repo | 狀態 | 可取用 |
 |---|---|---|
@@ -579,3 +593,39 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 4. Lin, J. et al. (2025). Continual Learning via Sparse Memory Finetuning. arXiv:2510.15103.（TriviaQA → NQ 協定、TF-IDF slot 選擇；其 1.3B 預訓練模型數字**不可**與本專案併排）
 5. Goyal, S. et al. (2026). Improving Sparse Memory Finetuning. arXiv:2604.05248.（Qwen2.5-0.5B 改裝；本專案改用並聯掛載而非替換 FFN）
 6. arXiv:2605.03229. Sparse Memory Finetuning as a Low-Forgetting Alternative to LoRA and Full Finetuning.
+
+---
+
+## 13. 協作流程與交接當下的狀態（換機接手先讀這裡）
+
+### 13.1 誰做什麼
+
+- **使用者**：決定方向；在兩邊之間傳話。
+- **開發機上的 Claude**（接手者）：判讀回報、改程式、在 CPU 上跑測試與 dry-run、推送到 `ufocash16785/come`、更新本文件。**看不到 4090 的原始輸出**，只看得到使用者貼過來的回報。
+- **寶兒姐**：4090（WSL）機器上的 agent，透過 Telegram 對話。負責拉最新版、實跑、回報數字。她不改架構、不自己開新的實驗軸；曾直接提交過 `run.sh` 與 `data/manifest.json`，所以**推送前一律先 `git pull --rebase`**（有未提交的修改時會失敗，先 commit）。
+
+### 13.2 一輪的流程
+
+1. 使用者貼上寶兒姐的回報。
+2. 判讀：先對照本文件事先訂定的判讀表，再說哪裡同意、哪裡不同意。寶兒姐的結論常常說得比資料能支持的更滿，要回到數字自己推一次；自己先前說錯的也要明講更正。
+3. 需要時改程式 → 測試 → dry-run → commit → `git pull --rebase` → push → 更新本文件（§0、§6、§7、§9 與測試數）。
+4. 給使用者：結論、改了什麼、下一步要跑的指令、**事先訂定的判讀表**。
+5. 使用者說「貼進輸入框」時，把給寶兒姐的訊息貼進瀏覽器裡 Telegram 網頁版該對話的輸入框，**不要送出**，使用者自己送。訊息固定包含：判讀、已修內容與 commit、要執行的指令（含預期的 commit 與測試通過數）、要回報的項目、判讀表、以及「跑完先回報，不要自己開新軸」。
+
+### 13.3 慣例
+
+- 回覆使用者與本文件用繁體中文；程式、註解、commit message 用英文。
+- 只在 CPU 上驗證過的東西要明講「只做過 dry-run」。dry-run 的數值沒有意義，只驗證程式路徑。
+- 新實驗先寫判讀表再跑，結果回來後照表判讀；表上沒有的結果要明說，不要硬套。
+- 資料協定（`data_seed`、各集合大小、manifest）是凍結的。任何會改動它的提案都要升 spec 版本，並先問使用者。
+- 修補多行程式時，把修補腳本寫成檔案再執行，不要用 shell heredoc 內嵌（引號會出錯）；Windows 主控台是 cp950，印非 ASCII 內容用 `!a`。
+
+### 13.4 交接當下（2026-12-01）
+
+- **已送給寶兒姐、尚未收到回報**：`overfit_probe` 的學習率掃描（§9 的五支指令），以及 `8caa0c7` 的兩項驗證。
+- **回報回來時先檢查三件事**：
+  1. 測試是否 56 passed（上一版在有 CUDA 的機器上有 2 個失敗，已修，未在 GPU 上驗證）。
+  2. 探測第 0 步的 F1 是否仍是 35.0。不是的話，代表 `eval_qa` 停止條件的修改動到了計分，要先修這個，其他數字都不能用。
+  3. `tok` 是否降到個位數（停止條件修改生效）。
+- 然後照 §9 的判讀表決定下一步。
+- **尚未動手、等結果才做**：事實流用新學習率重跑 `memory_adam`；階段 3 閘門改寫為「基準建立」並升 spec 至 v3.2；P9 的協定加長；P1b 的成長 Bank 設計；移植 `growth_controller`。
