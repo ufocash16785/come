@@ -26,7 +26,14 @@ import torch
 
 from backbone import load_backbone
 from data import TokenStream
-from evaluate import RoutingCounter, eval_all, eval_background, lm_loss
+from evaluate import (
+    RoutingCounter,
+    collapse_gate,
+    eval_all,
+    eval_background,
+    lm_loss,
+    routing_concentration,
+)
 from parallel_mount import (
     load_memory_state_dict,
     memory_parameters,
@@ -147,10 +154,17 @@ def main() -> int:
             model(input_ids=batch.to(device))
             counter.update()
 
+    concentration = {str(k): routing_concentration(v) for k, v in counter.counts.items()}
+    for idx, c in concentration.items():
+        print(
+            f"[stage2b] layer {idx} routing: usage={c['usage_pct']:.1f}% "
+            f"effective_slots={c['effective_slots_pct']:.1f}% top1%_share={c['top1pct_share']:.1f}%"
+        )
+
     nq_drop = base_metrics["nq"]["f1"] - warm_metrics["nq"]["f1"]
     gates = {
         "bg_loss_not_worse": warm_bg["loss"] <= base_bg["loss"],
-        "usage_ok": warm_bg["usage_pct_min"] >= cfg.gate_min_usage_pct,
+        "no_routing_collapse": collapse_gate(concentration, cfg),
         "nq_drop_ok": nq_drop <= cfg.gate_max_nq_f1_drop,
     }
     for name, ok in gates.items():
@@ -194,6 +208,7 @@ def main() -> int:
                 "metrics": warm_metrics,
                 "background_val_loss": warm_bg["loss"],
                 "usage_pct": warm_bg["usage_pct"],
+                "routing_concentration": concentration,
                 "nq_f1_drop": nq_drop,
                 "curve": curve,
             },

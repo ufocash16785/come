@@ -3,6 +3,7 @@ TriviaQA), GSM8K answer NLL, background LM loss, and memory routing usage.
 """
 from __future__ import annotations
 
+import math
 import re
 import string
 from collections import Counter
@@ -147,6 +148,40 @@ class RoutingCounter:
 
     def usage_pct(self) -> Dict[int, float]:
         return {idx: 100.0 * float((c > 0).float().mean()) for idx, c in self.counts.items()}
+
+
+def routing_concentration(counts: torch.Tensor) -> Dict[str, float]:
+    """How concentrated a slot-access histogram is (spec §4 stage 2b).
+
+    usage_pct            slots accessed at least once (grows with the number
+                         of tokens counted, so it is reported, not gated)
+    effective_slots_pct  exp(entropy) / N: the size of a uniform pool that
+                         would carry the same access distribution
+    top1pct_share        share of all accesses taken by the busiest 1% slots
+    """
+    n = counts.numel()
+    total = float(counts.sum())
+    if total == 0:
+        return {"usage_pct": 0.0, "effective_slots_pct": 0.0, "top1pct_share": 0.0, "n_accesses": 0}
+    p = counts.double() / total
+    nz = p[p > 0]
+    entropy = float(-(nz * nz.log()).sum())
+    top = max(1, n // 100)
+    return {
+        "usage_pct": 100.0 * float((counts > 0).double().mean()),
+        "effective_slots_pct": 100.0 * math.exp(entropy) / n,
+        "top1pct_share": 100.0 * float(counts.double().topk(top).values.sum()) / total,
+        "n_accesses": int(total),
+    }
+
+
+def collapse_gate(conc: Dict[str, Dict[str, float]], cfg: Config) -> bool:
+    """True when no mounted layer's routing has collapsed."""
+    return all(
+        c["effective_slots_pct"] >= cfg.gate_min_effective_slots_pct
+        and c["top1pct_share"] <= cfg.gate_max_top1pct_share
+        for c in conc.values()
+    )
 
 
 @torch.no_grad()

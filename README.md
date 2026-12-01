@@ -36,7 +36,8 @@ scripts/
   prepare_data.py             一次性凍結資料到 data/*.jsonl + manifest.json
   eval_baseline.py            階段 1：原模型基準
   mount_and_warmup.py         階段 2：掛載恆等驗證 + 基底 Bank 暖身
-tests/                        16 個單元測試
+  routing_report.py           從既有 checkpoint 重算路由集中度與崩潰門檻
+tests/                        17 個單元測試
 ```
 
 ## 使用方式
@@ -74,7 +75,13 @@ dry-run 只寫 `results/dry_run.jsonl`。腳本在門檻未過時以 exit code 2
 |---|---|
 | 1 基準 | NQ F1 ≥ 5，否則改用 `qwen15b_4090.yaml` |
 | 2a 掛載 | logits 最大差為 0，三項指標與原模型相同 |
-| 2b 暖身 | 背景 val loss 不高於基準、slot 使用率 ≥ 50%、NQ F1 下降 ≤ 1 點 |
+| 2b 暖身 | 背景 val loss 不高於基準、路由未崩潰（有效 slot ≥ 5% 且前 1% slot 佔比 ≤ 50%）、NQ F1 下降 ≤ 1 點 |
+
+slot 使用率只記錄、不當門檻，理由見 spec §4.1。既有 checkpoint 可直接重新判定：
+
+```bash
+python scripts/routing_report.py checkpoints/qwen05b_base_warmup.pt
+```
 
 ## 目前的驗證範圍
 

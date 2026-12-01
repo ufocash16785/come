@@ -85,8 +85,11 @@ class Config:
 
     # --- gates (spec §4) ---
     gate_min_nq_f1: float = 5.0
-    gate_min_usage_pct: float = 50.0
     gate_max_nq_f1_drop: float = 1.0
+    # Routing-collapse gate. Raw slot usage % is only reported: a low value
+    # on an additive branch means spare capacity, not necessarily collapse.
+    gate_min_effective_slots_pct: float = 5.0
+    gate_max_top1pct_share: float = 50.0
 
     # derived by validate()
     top_k_per_step: Optional[int] = None

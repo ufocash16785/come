@@ -39,3 +39,23 @@ def test_token_stream_is_deterministic_and_full():
 def test_qa_prompt_ends_with_open_answer():
     prompt = build_qa_prompt([{"question": "q1?", "answers": ["a1"]}], "q2?")
     assert prompt.endswith("Q: q2?\nA:") and "A: a1" in prompt
+
+
+def test_routing_concentration_extremes():
+    from config import Config
+    from evaluate import collapse_gate, routing_concentration
+
+    cfg = Config().validate()
+    uniform = routing_concentration(torch.full((1000,), 7))
+    assert abs(uniform["effective_slots_pct"] - 100.0) < 1e-6 and abs(uniform["top1pct_share"] - 1.0) < 1e-6
+    # a third of the pool used evenly: low usage, but not collapsed
+    third = torch.zeros(1000, dtype=torch.long)
+    third[:330] = 5
+    c = routing_concentration(third)
+    assert abs(c["usage_pct"] - 33.0) < 1e-6 and abs(c["effective_slots_pct"] - 33.0) < 1e-6
+    assert collapse_gate({"0": c}, cfg)
+    # nearly everything on a handful of slots: collapsed
+    spike = torch.ones(1000, dtype=torch.long)
+    spike[:5] = 100000
+    assert not collapse_gate({"0": routing_concentration(spike)}, cfg)
+    assert routing_concentration(torch.zeros(10, dtype=torch.long))["n_accesses"] == 0
