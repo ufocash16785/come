@@ -37,7 +37,7 @@ from continual import (
 )
 from data import TokenStream, sha256_file
 from evaluate import eval_all, eval_qa, paired_bootstrap_ci
-from parallel_mount import load_memory_state_dict, mount_memory
+from parallel_mount import load_memory_state_dict, memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
 
@@ -103,6 +103,10 @@ def main() -> int:
     parser.add_argument("--init-checkpoint", default=None, help="stage 2 warm-up checkpoint")
     parser.add_argument("--no-before-cache", action="store_true", help="re-measure the pre-write metrics")
     parser.add_argument("--tag", default=None, help="suffix for the result run_id, e.g. lr3e-5 in a sweep")
+    parser.add_argument(
+        "--save-branch", action="store_true",
+        help="save the final memory-branch weights to checkpoints/<run_id>_final.pt (input of scripts/diagnose_branch.py)",
+    )
     args = parser.parse_args()
     cfg = build_config(args)
     if args.dry_run:
@@ -262,10 +266,17 @@ def main() -> int:
     if slots_touched:
         print(f"[stage3:sparse_memory] distinct slots ever updated: {slots_touched}")
 
+    run_id = f"{cfg.run_id}_{args.method}" + (f"_{args.tag}" if args.tag else "")
+    if args.save_branch:
+        out = ROOT / "checkpoints" / (f"dry_run_{run_id}_final.pt" if args.dry_run else f"{run_id}_final.pt")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"memory": memory_state_dict(mounted), "run_id": run_id, "config": cfg.to_dict()}, out)
+        print(f"[stage3] saved final branch to {out}")
+
     path = write_result(
         {
             "stage": "stage3_continual",
-            "run_id": f"{cfg.run_id}_{args.method}" + (f"_{args.tag}" if args.tag else ""),
+            "run_id": run_id,
             "method": args.method,
             "backbone": cfg.backbone_name,
             "dry_run": args.dry_run,
