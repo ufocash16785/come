@@ -126,3 +126,31 @@ def test_eval_all_per_example_flag():
     assert "per_example_f1" not in plain["nq"]
     assert len(paired["nq"]["per_example_f1"]) == 5 and len(paired["triviaqa"]["per_example_f1"]) == 3
     assert paired["nq"]["f1"] == plain["nq"]["f1"]
+
+
+def test_answer_end_stops_at_merged_newline_tokens_only_after_content():
+    """Qwen ids from the 4090: 271 is "\\n\\n", 198 is "\\n", 151643 is eos."""
+    from evaluate import answer_end
+
+    sets = {"ws": [198, 271, 220, 151643], "nl_ws": [198, 271], "nl_after": [900]}
+    hard = [151643, 198]
+    row = [15948, 271, 48, 25, 879, 374, 198, 151643]
+    assert answer_end(row, hard, sets) == 1  # used to run on to the 198 at index 6
+    assert answer_end([271, 15948, 271, 48], hard, sets) == 2  # leading blank line is stripped, not scored
+    assert answer_end([220, 15948, 900, 48], hard, sets) == 2  # ".\\n"-style token
+    assert answer_end([198, 15948], hard, sets) == 0  # plain newline: unchanged behaviour
+    assert answer_end([15948, 48, 25], hard, sets) is None
+
+
+def test_eval_qa_stop_criterion_matches_answer_end():
+    from backbone import load_backbone
+    from config import Config
+    from evaluate import _AnswerEnded, newline_token_sets
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32).validate()
+    _, tok, device = load_backbone(cfg, dry_run=True)
+    sets = newline_token_sets(tok)
+    assert 10 in sets["nl_ws"] and 32 in sets["ws"] and 65 not in sets["ws"]
+    crit = _AnswerEnded(2, sets, device)
+    rows = torch.tensor([[1, 2, 10, 65, 66], [1, 2, 65, 10, 66], [1, 2, 65, 66, 67]], device=device)
+    assert crit(rows, None).tolist() == [False, True, False]

@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 import torch
 import torch.nn.functional as F
+from transformers import StoppingCriteria, StoppingCriteriaList
 
 from backbone import TokenizerAdapter
 from config import Config
@@ -73,6 +74,71 @@ def _limit(examples: List[dict], cfg: Config, limit: Optional[int] = None) -> Li
 # ---------- metrics ----------
 
 @torch.no_grad()
+def newline_token_sets(tok: TokenizerAdapter) -> Dict[str, List[int]]:
+    """Token ids that can end the answer line, found by decoding the vocabulary
+    once (cached on the tokenizer).
+
+    BPE vocabularies have many tokens containing a newline besides "\n" itself
+    -- Qwen emits "\n\n" (271) after a few-shot answer, which is not the "\n"
+    token (198), so stopping on 198 alone let every answer run to the budget.
+
+      ws        decode to whitespace only (or to nothing: special tokens)
+      nl_ws     whitespace only and containing a newline, e.g. "\n\n"
+      nl_after  a newline after some content inside the token, e.g. ".\n"
+    """
+    cached = getattr(tok, "_newline_sets", None)
+    if cached is not None:
+        return cached
+    n = len(tok.tok) if hasattr(tok, "tok") else tok.vocab_size
+    sets: Dict[str, List[int]] = {"ws": [], "nl_ws": [], "nl_after": []}
+    for i in range(n):
+        text = tok.decode([i])
+        if text.strip() == "":
+            sets["ws"].append(i)
+            if "\n" in text:
+                sets["nl_ws"].append(i)
+        elif "\n" in text.lstrip():
+            sets["nl_after"].append(i)
+    tok._newline_sets = sets
+    return sets
+
+
+def answer_end(row: List[int], hard_stop: List[int], sets: Dict[str, List[int]]) -> Optional[int]:
+    """Index of the token that ends the answer, or None.
+
+    The scored text is `decode(row).strip().split("\n")[0]`, so generation may
+    stop at a newline only once some content has been produced: a leading
+    blank line is stripped, not scored. `hard_stop` (eos and the plain "\n"
+    token) always stops, as it did before this function existed, so recorded
+    scores do not change."""
+    ws, nl_ws, nl_after = (set(sets[k]) for k in ("ws", "nl_ws", "nl_after"))
+    content = False
+    for j, t in enumerate(row):
+        if t in hard_stop or t in nl_after:
+            return j
+        if t not in ws:
+            content = True
+        elif content and t in nl_ws:
+            return j
+    return None
+
+
+class _AnswerEnded(StoppingCriteria):
+    """Batched form of `answer_end` for model.generate (per-row verdict)."""
+
+    def __init__(self, prompt_len: int, sets: Dict[str, List[int]], device):
+        self.prompt_len = prompt_len
+        self.ws, self.nl_ws, self.nl_after = (
+            torch.tensor(sets[k], dtype=torch.long, device=device) for k in ("ws", "nl_ws", "nl_after")
+        )
+
+    def __call__(self, input_ids, scores, **kwargs):
+        gen = input_ids[:, self.prompt_len:]
+        content = (~torch.isin(gen, self.ws)).cumsum(dim=1) > 0
+        ended = torch.isin(gen, self.nl_after) | (torch.isin(gen, self.nl_ws) & content)
+        return ended.any(dim=1)
+
+
 def eval_qa(
     model, tok: TokenizerAdapter, device, examples: List[dict], fewshot: List[dict], cfg: Config,
     limit: Optional[int] = None,
@@ -81,12 +147,13 @@ def eval_qa(
     """5-shot closed-book QA, greedy decode, answer = first generated line.
     Returns F1/EM in percent.
 
-    Generation stops as soon as every row has emitted a newline (when the
-    tokenizer has a single-token newline). Only text before the first
-    newline was ever scored, so this changes the cost, not the metric."""
+    Generation stops as soon as every row has finished its answer line (see
+    `answer_end`). Only text before the first newline was ever scored, so
+    this changes the cost, not the metric."""
     examples = _limit(examples, cfg, limit)
     newline = tok.encode("\n")
     stop_ids = [tok.eos_token_id] + (newline if len(newline) == 1 else [])
+    nl_sets = newline_token_sets(tok)
     prompts = [tok.encode(build_qa_prompt(fewshot, ex["question"]))[-MAX_PROMPT_TOKENS:] for ex in examples]
     order = sorted(range(len(examples)), key=lambda i: len(prompts[i]))
     f1_sum = em_sum = 0.0
@@ -104,6 +171,7 @@ def eval_qa(
             do_sample=False,
             pad_token_id=tok.pad_token_id,
             eos_token_id=stop_ids,
+            stopping_criteria=StoppingCriteriaList([_AnswerEnded(ids.shape[1], nl_sets, device)]),
         )
         for row, i in zip(out[:, ids.shape[1]:].tolist(), idxs):
             full_text = tok.decode(row)
@@ -111,8 +179,9 @@ def eval_qa(
             # token budget. A model that stops being able to do so is degrading,
             # and every unstopped row costs the full max_new_tokens.
             stopped_n += int("\n" in full_text or tok.eos_token_id in row)
-            # tokens actually generated: up to and including the first stop token
-            gen_tokens += next((j + 1 for j, t in enumerate(row) if t in stop_ids), len(row))
+            # tokens actually generated: up to and including the token that ended the answer
+            end = answer_end(row, stop_ids, nl_sets)
+            gen_tokens += len(row) if end is None else end + 1
             text = full_text.strip().split("\n")[0].strip()
             if i < N_SAMPLES:
                 # raw evidence for "what is the model actually emitting": the

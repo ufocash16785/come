@@ -411,6 +411,9 @@ class DynamicCoEPEERLayer(nn.Module):
         freeze_existing = self.cfg.base_bank_freeze_on_grow if freeze_existing is None else freeze_existing
 
         new_bank = self._make_grown_bank(m_new)
+        if calib_inputs is not None:  # callers may hand over CPU tensors
+            ref = next(self.parameters())
+            calib_inputs = calib_inputs.to(device=ref.device, dtype=ref.dtype)
 
         seed_new_bank(
             layer=self,

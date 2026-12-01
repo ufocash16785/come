@@ -76,7 +76,7 @@ def before_cache_path(ckpt_path: Path, protocol, cfg) -> Path:
     h = hashlib.sha256()
     h.update(sha256_file(ckpt_path).encode())
     key = {
-        "version": 3,  # 3: per-question F1 stored for the paired bootstrap
+        "version": 4,  # 4: answers stop at any newline token (tok / timing change, F1 must not)
         "files": {k: v["sha256"] for k, v in protocol["_manifest"]["files"].items()},
         "backbone": cfg.backbone_name,
         "dtype": cfg.backbone_dtype,

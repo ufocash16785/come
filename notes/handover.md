@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 54 個通過） |
+| 文件日期 | 2026-12-01（撰寫時 HEAD：`4250843`，測試 56 個通過） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -21,13 +21,13 @@
 **三個最重要的事實**：
 
 1. full FT 在低學習率（≤ 1e-6）學得最多（+23.8 F1）、遺忘近乎測不到；LoRA 上限約 +3.6；**靜態 sparse memory 在任何學習率都學不進去**（最高 +0.27，在雜訊內）。
-2. **記憶分支在目前的掛載方式下寫不進事實**：`memory_adam`（AdamW、全分支 118.6M 參數）在 lr 1e-4 與 1e-3 的增益都在雜訊內（+0.06、−1.04）。依事先訂定的規則，瓶頸判為掛載點與讀出路徑（H2），**階段 4 不能直接開始**。是「存不下」還是「存了但評測讀不到」尚未分辨，`overfit_probe.py` 已實作、**尚未實跑**（§6 P3）。
+2. **記憶分支在事實流裡寫不進事實，目前最可能的原因是步長太小**：`memory_adam`（AdamW、全分支）在事實流中 lr 1e-4、1e-3 的增益都在雜訊內。`overfit_probe`（同一批 8 筆事實 100 步，lr 3e-4）顯示分支的訓練 loss 與評測提示下的 loss **都在降**，只是 100 步才降到 1.62，LoRA 40 步就到 0.03。所以讀出路徑是通的、位址漂移不是主因；尚未驗證的是「把學習率加大就能存進去，而且不傷其他事實」（§6 P3、§9）。**階段 4 仍不能開始。**
 3. `add_bank` 原本有一個缺陷：新 Bank 掛載後永遠選不進 Top-k，因此不會被訓練。**已修**，改成「加法式」新 Bank（§2.7、§6 P1）。但加法式在結構上**沒有隔離**，等同常開的 adapter，H4 目前沒有機制可依靠（§6 P1b）；不建議直接在它上面蓋階段 4。
 
 **接手後的前三件事**：
 
-1. 在 4090 上跑 `overfit_probe.py` 三支（§9），貼回 loss 曲線、F1 與原始樣本。
-2. 依 §9 的判讀表決定掛載要怎麼改；改完先過 `overfit_probe`，再回事實流。
+1. 在 4090 上跑 `overfit_probe.py` 的學習率掃描（§9），貼回每支的 loss 曲線、F1 與 `loss(ctrl)`。
+2. 依 §9 的判讀表決定：有可用學習率就回事實流重跑 `memory_adam`；沒有就檢討分支的輸出尺度與掛載層。
 3. 依 §6 P1b 決定成長 Bank 的設計（加法式沒有隔離），再把 `growth_controller` 從 dynamicn 移植進來。
 
 ---
@@ -344,16 +344,26 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 - **`memory_adam` 最終結果（4090 回報）**：lr 1e-4 增益 +0.06、lr 1e-3 增益 −1.04；NQ 與 probe 的配對 95% CI 都跨 0。依 §9 事先訂定的規則判為 H2。
 - 四等分增益（早 → 晚）：1e-4 為 −1.0 / +0.9 / −0.1 / +0.3，1e-3 為 −2.8 / −0.6 / −1.2 / +0.5。**最後寫入的那一段也沒有增益**，所以「先存進去、後來被蓋掉」基本可排除（`backbone_ft` 1e-6 的最後一段是 +25.2）。剩下兩種：4 步內存不下，或存了但 few-shot 評測提示讀不到。
 - 分支確實在動：lr 1e-3 時 GSM8K NLL 變化 −0.0229，比 full FT 1e-6 的變化還大。輸出被改了，只是沒有改成事實。
-- 仍未排除的混淆：`memory_adam` 預設也訓練 key 與 query 投影（位址漂移）。`memory_adam_scope=values` 與 `overfit_probe.py`（同一批 8 筆事實訓練 100 步）用來分辨，**尚未實跑**。
+- **`overfit_probe` 結果（4090 回報；8 筆事實、同一批 100 步；起始 eval ctx loss 3.797、F1 35.0）**：
+
+  | 方法 | lr | 第 20 / 40 / 100 步 bare loss | 第 100 步 eval ctx loss | F1 |
+  |---|---|---|---|---|
+  | lora（對照） | 1e-4 | 1.270 / 0.029 / 0.000 | 1.703 | 35.0 → 75.0 |
+  | memory_adam，scope=all | 3e-4 | 2.874 / 2.475 / 1.621 | 2.784 | 35.0 → 37.5 |
+  | memory_adam，scope=values | 3e-4 | 3.168 / 2.834 / 2.202 | 3.328 | 35.0 → 27.5 |
+
+  判讀：(1) 探測有效（LoRA 對照升到 75）。(2) 分支的 bare loss 與 eval ctx loss 同步下降，**讀出路徑是通的**；先前「存了但評測讀不到」的可能性排除。(3) 凍結位址（values）更慢，**位址漂移不是主因**。(4) 分支在 lr 3e-4 下 100 步仍未收斂，loss 近乎線性下降、沒有看到平台。F1 的 ±7.5 是 8 題裡差一題，屬雜訊。
+- **目前的解釋（未驗證）**：AdamW 每步的位移約等於學習率。lr 3e-4 是我隨手訂的預設，對這個分支可能單純太小；事實流裡每批只有 4 步，更不夠。「分支比 LoRA 慢兩個數量級」只是這一個學習率下的觀察，不是分支的性質。要驗證的是：加大學習率後能不能把 bare loss 壓到接近 0、F1 上升，而且未訓練事實的 `loss(ctrl)` 不上升。
+- 這也讓 H1 重新有意義：若大學習率能存進去但會傷到共用的熱門 slot（前 1% 的 slot 佔 44% 存取），就需要遮罩或逐 slot 的步長，也就是寫入規則的問題。
 - `backbone_ft` 與 `full_ft` 同學習率的結果幾乎逐項相同（§7）。這**不能**當作「分支沒有容量」的證據：AdamW 每步位移上限約等於學習率，lr 1e-6 下分支參數整條流最多移動約 5e-4，本來就不可能有貢獻。它只說明 full FT 的成績全部來自骨幹。
 - **更正**：先前寫的「訓練後答案吃滿 token 上限，表示分支改變了輸出」不成立。`backbone_ft` 與 full FT 的 `tok` 也是 15.4，所有方法都一樣，這是評測停止條件的問題（P6），不是分支的性質。
-- 文獻線索（推論，未在本專案驗證）：ROME / MEMIT 一類的事實編輯多作用在偏前中段的 MLP 層；第 12 層在 24 層模型中屬於中後段。若 `overfit_probe` 顯示分支連一批都記不住，下一個要試的是更前面的掛載層。
+- 文獻線索（推論，未在本專案驗證）：ROME / MEMIT 一類的事實編輯多作用在偏前中段的 MLP 層；第 12 層在 24 層模型中屬於中後段。探測顯示第 12 層讀得到，所以換層目前不是優先事項；只有在學習率掃描找不到可用點時才試。
 
 **P4 — 路由集中度餘裕只有 1.7 個百分點**（有效 slot 6.7% 對 5%），且兩條線相關（851 個 slot 吃掉一半存取）。換 query norm 或加 load balance 時，這是第一個要看的數字。
 
 **P5 — 測量雜訊**：NQ 1000 題，F1 標準誤約 1 個點（相對基準 11.05 約 9%），NQ 下降 10% 以內分不出和 0。首輪 run 沒有配對區間；補跑後 full FT 1e-6 的 NQ 變化為 −0.93 [−2.43, +0.49]、probe −0.99 [−3.49, +1.66]，**都跨 0**，所以首輪報的「NQ 下降 8.4%」沒有統計支撐。另外 NQ 與 GSM8K 在 full FT 3e-7 反而變好，可能是格式適應（簡短答案加換行），不是知識變多。
 
-**P6 — 評測速度未解釋**：完整點從 28 分鐘降到 6.2 分鐘（提早停止、子集、快取、大批次）。**所有方法的 `tok` 都在 15.4–15.7（上限 16），而 `stop%` 是 93–100%**：答案文字裡有換行，但生成沒有在換行處停下。推測模型輸出的是含換行的合併 token（不是設定的單一換行 stop token）；未證實，`463e771` 起每個量測點會印原始 token id，看到後再修停止條件（只影響時間，不影響計分）。另外 **wall time 不能跨 run 比較**：`memory_adam` 1e-4 與 1e-3 的 `tok` 相同，量測時間卻差 12 倍（358–998 秒對 28–81 秒），前者疑似受 WSL / Windows 端資源競爭拖慢。
+**P6 — 評測生成沒有在答案結束時停下（已修，待 4090 驗證）**：所有方法（含寫入前）的 `tok` 都是 15.4–15.8（上限 16）。原始 token id 顯示原因：few-shot 提示以空行分隔範例，模型在答案後輸出的是 `"\n\n"`（Qwen id 271），不是設定為停止的 `"\n"`（id 198），於是接著生成下一個 `Q:`，直到碰巧出現 198。現在 `eval_qa` 會掃一次詞表，凡是含換行的 token 都能結束答案（前提是已經有內容，開頭的空行不算），計分文字不變。**驗證方式**：寫入前快取版本已升到 4，下一支 stage 3 run 會重量；F1 必須仍是 24.94 / 11.05 / 28.13，`tok` 應降到個位數。若 F1 變了就是這個修改有錯。另外 **wall time 不能跨 run 比較**：`memory_adam` 1e-4 與 1e-3 的 `tok` 相同，量測時間卻差 12 倍，前者疑似受 WSL / Windows 端資源競爭拖慢。
 
 **P7 — 診斷腳本會誤導**：`diagnose_sparse.py` 的步長探測每個學習率只走 4 批、從 checkpoint 重來，看不到累積漂移，曾導致錯誤的「步長問題」判定。**不要用它挑學習率**；其中的 slot 重疊（B 段）仍有效。
 
@@ -447,34 +457,37 @@ h_out = FFN_orig(h) + Δ_mem(h),      Δ_mem(h) = Σ_t γ_t · PEER_t(…)   （
 - 遺忘要比同學習量；要事先訂定規則，看了結果再調門檻等於沒有門檻。
 - NQ 雜訊大，遺忘結論要附配對區間，並以低雜訊的 GSM8K NLL 為主。
 - `stop%` 只證明答案有結束，不證明答案正確或長度；速度數字必須綁模型狀態。
+- 測試要在有 GPU 的機器上也跑一次：`add_bank` 的校準輸入沒有跟著層搬到 GPU，CPU 上 54 個全過、4090 上 2 個失敗（已修，`add_bank` 會自行搬移）。
+- 探測腳本的預設超參不是結論的一部分：`memory_adam` 的 lr 3e-4 是隨手訂的，「分支很慢」必須先掃學習率才能說。
 - 單元測試要覆蓋「想要的行為」而不只是「不要壞的行為」：`add_bank` 的恆等測試通過，卻漏掉了「新 Bank 不可訓練」（P1，已補測試）。
 
 ---
 
 ## 9. 待辦與決策樹
 
-**已完成**：`memory_adam`（1e-4、1e-3）、`backbone_ft`（3e-7、1e-6）、full FT 補配對區間。結果見 §7；依事先訂定的規則，`memory_adam` 學不進去 → H2 → 階段 4 不能直接開始；`backbone_ft` ≈ `full_ft` → full FT 成績全來自骨幹。
+**已完成**：`memory_adam`（1e-4、1e-3）、`backbone_ft`（3e-7、1e-6）、full FT 補配對區間（§7）；`overfit_probe` 三支（§6 P3）。
 
 **待在 4090 實跑**（每支約一分鐘，不寫 `runs.jsonl`；一次一支）：
 
 ```
-./run.sh scripts/overfit_probe.py --method lora                                              # 對照：已知學得進去
-./run.sh scripts/overfit_probe.py --method memory_adam
-./run.sh scripts/overfit_probe.py --method memory_adam --override memory_adam_scope=values
+./run.sh scripts/overfit_probe.py --method memory_adam --override update_lr_memory_adam=1e-3
+./run.sh scripts/overfit_probe.py --method memory_adam --override update_lr_memory_adam=3e-3
+./run.sh scripts/overfit_probe.py --method memory_adam --override update_lr_memory_adam=1e-2
+./run.sh scripts/overfit_probe.py --method memory_adam --override update_lr_memory_adam=3e-2
+./run.sh scripts/overfit_probe.py --method lora          # 對照，取得 loss(ctrl) 的參考值
 ```
+
+`loss(ctrl)` 是 8 筆**沒有訓練**的事實在評測提示下的 loss：跟著降代表學到的是答題格式，上升代表傷到別的知識。
 
 **判讀（事先訂定）**：
 
-| `memory_adam` 的結果 | 結論 | 下一步 |
+| 結果 | 結論 | 下一步 |
 |---|---|---|
-| bare loss 降、F1 升 | 分支存得下，評測也讀得到；事實流裡是 4 步不夠 | 增加每批步數或學習率再回事實流；掛載點不用動 |
-| bare loss 降、eval ctx loss 不降、F1 不動 | 存了，但 few-shot 提示下讀不到（寫入時與評測時的隱狀態不同，查到不同的 slot 或讀出被上下文蓋過） | 改寫入格式（帶 few-shot 前綴寫入）或改掛載層；先用 `overfit_probe` 驗證 |
-| bare loss 不降 | 連一批都記不住 | 換掛載層（先試更前面的層，如 4–8），仍不行則檢討分支輸出尺度 |
-| `scope=values` 明顯優於 `all` | 位址漂移是主因 | 寫入時凍結 key 與 query 投影 |
+| 某個 lr 讓 bare loss < 0.1、F1 明顯上升、`loss(ctrl)` 不高於起始值 | 分支存得下，先前只是步長太小 | 用該 lr（及低一檔）在事實流重跑 `memory_adam`，看增益與 GSM8K NLL |
+| bare loss 壓得下去，但 `loss(ctrl)` 明顯上升 | 存得下，但寫入會傷到共用 slot | 回到寫入規則（H1）：Adam 加 TF-IDF 遮罩，或熱門 slot 降步長 |
+| 所有 lr 都壓不到 0.1，或先發散 | 步長不是唯一問題 | 檢討分支輸出尺度（相對殘差流的範數）與掛載層 |
 
-LoRA 對照若 F1 不升，代表探測本身有問題，先修探測。
-
-**之後**：依 `overfit_probe` 結果決定掛載設計 → 實作並驗證 P1b 的「分數門檻啟用」成長 Bank（或確認加法式的遺忘可接受）→ 補階段 4 的新指標（P11）→ 移植 `growth_controller`（P2）→ 重新設計階段 4 的比較與贏的標準（P9：現行協定下 full FT 無可超越，須先拉長事實流或改贏的定義）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
+**之後**：依學習率掃描結果決定寫入方式與掛載設計 → 實作並驗證 P1b 的「分數門檻啟用」成長 Bank（或確認加法式的遺忘可接受）→ 補階段 4 的新指標（P11）→ 移植 `growth_controller`（P2）→ 重新設計階段 4 的比較與贏的標準（P9：現行協定下 full FT 無可超越，須先拉長事實流或改贏的定義）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
 
 ---
 
@@ -506,13 +519,13 @@ LoRA 對照若 F1 不升，代表探測本身有問題，先修探測。
 | `scripts/compare_stage3.py` | 階段 3 彙總、healthy branch、同增益內插 |
 | `scripts/diagnose_sparse.py` | sparse 診斷（慎用，見 P7） |
 | `scripts/overfit_probe.py` | 單批過擬合探測：同一批事實訓練多步，看方法存不存得下、評測提示讀不讀得到 |
-| `tests/` | 54 個單元測試 |
+| `tests/` | 56 個單元測試 |
 | `run.sh` | 啟動器（設 `USE_TF=0`、`PYTHONUNBUFFERED=1`） |
 
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 54 passed
+./run.sh -m pytest -q tests                                  # 應為 56 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
