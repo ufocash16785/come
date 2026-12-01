@@ -18,6 +18,7 @@
 
 ```
 spec/come_spec_v3.md          實驗規格
+notes/                       研究筆記（已實測、推論、未答問題的整理）
 configs/
   qwen05b_4090.yaml           預設：單 Bank、C=1（靜態 sparse memory 基礎設定）
   qwen05b_4090_c2.yaml        消融：C=2 鏈
