@@ -29,12 +29,13 @@ from typing import Dict, List, Optional, Tuple
 ROOT = Path(__file__).resolve().parents[1]
 
 METHODS = ["full_ft", "lora", "sparse_memory"]  # the gate compares these three
-SHOWN = METHODS + ["memory_adam"]  # memory_adam is a diagnostic: listed, never gated
+SHOWN = METHODS + ["memory_adam", "backbone_ft"]  # diagnostics: listed, never gated
 LR_KEY = {
     "full_ft": "update_lr_full_ft",
     "lora": "update_lr_lora",
     "sparse_memory": "update_lr_sparse",
     "memory_adam": "update_lr_memory_adam",
+    "backbone_ft": "update_lr_backbone_ft",
 }
 
 Point = Tuple[float, float, float]  # (lr, gain, nq_drop_pct)
@@ -103,26 +104,35 @@ def main() -> int:
 
     print(
         f"{'run_id':32s} {'method':13s} {'lr':>8s} {'params(M)':>9s} {'new F1':>14s} {'gain':>7s} "
-        f"{'NQ F1':>14s} {'NQ drop%':>8s} {'GSM8K NLL':>16s} {'stop%':>6s} {'tok':>5s}"
+        f"{'NQ F1':>14s} {'NQ drop%':>8s} {'NQ dF1 [95% CI]':>22s} {'GSM8K NLL':>16s} {'dNLL':>7s} {'stop%':>6s} {'tok':>5s}"
     )
     by_method: Dict[str, List[Point]] = {}
+    by_method_nll: Dict[str, List[Point]] = {}
     for run_id, r in sorted(latest.items(), key=lambda kv: (kv[1]["method"], kv[1]["config"].get(LR_KEY[kv[1]["method"]], 0))):
         b, fin = r["before"], r["final"]
         lr = float(r["config"][LR_KEY[r["method"]]])
         drop = fin["nq_drop_pct"]
         stop = fin.get("new_stopped_pct")
         tok = fin.get("new_gen_tokens_mean")
+        ci = fin.get("nq_f1_delta_ci")
+        if ci is not None:
+            sig = "*" if (ci["lo"] > 0 or ci["hi"] < 0) else " "
+            ci_txt = f"{ci['mean']:+.2f} [{ci['lo']:+.2f},{ci['hi']:+.2f}]{sig}"
+        else:
+            ci_txt = "n/a"
+        d_nll = fin["gsm8k_nll"] - b["gsm8k"]["nll"]
         print(
             f"{run_id:32s} {r['method']:13s} {lr:8.1e} {r['trainable_params'] / 1e6:9.2f} "
             f"{b['triviaqa_new']['f1']:6.2f}->{fin['new_f1']:6.2f} {fin['new_f1_gain']:+7.2f} "
             f"{b['nq']['f1']:6.2f}->{fin['nq_f1']:6.2f} "
-            f"{(f'{drop:.1f}' if drop is not None else 'n/a'):>8s} "
-            f"{b['gsm8k']['nll']:7.4f}->{fin['gsm8k_nll']:7.4f} "
+            f"{(f'{drop:.1f}' if drop is not None else 'n/a'):>8s} {ci_txt:>22s} "
+            f"{b['gsm8k']['nll']:7.4f}->{fin['gsm8k_nll']:7.4f} {d_nll:+7.4f} "
             f"{(f'{stop:.0f}' if stop is not None else 'n/a'):>6s} "
             f"{(f'{tok:.1f}' if tok is not None else 'n/a'):>5s}"
         )
         if drop is not None:
             by_method.setdefault(r["method"], []).append((lr, fin["new_f1_gain"], drop))
+        by_method_nll.setdefault(r["method"], []).append((lr, fin["new_f1_gain"], d_nll))
 
     targets = [float(x) for x in args.targets.split(",")]
     res = matched_gain_gate(by_method, targets)
@@ -137,6 +147,16 @@ def main() -> int:
     for t in targets:
         cells = [res["table"][t][m] if m in METHODS else interpolate_drop(healthy_branch(by_method.get(m, [])), t) for m in SHOWN]
         print(f"  {t:+11.1f} " + " ".join(f"{(f'{c:.1f}' if c is not None else '-'):>14s}" for c in cells))
+
+    print(
+        "\nGSM8K NLL increase interpolated at matched gain (the lower-noise forgetting signal: 500 problems, "
+        "many tokens each; '-' = not bracketed):"
+    )
+    print(f"  {'target gain':>11s} " + " ".join(f"{m:>14s}" for m in SHOWN))
+    for t in targets:
+        cells = [interpolate_drop(healthy_branch(by_method_nll.get(m, [])), t) for m in SHOWN]
+        print(f"  {t:+11.1f} " + " ".join(f"{(f'{c:+.4f}' if c is not None else '-'):>14s}" for c in cells))
+    print("  (* in the table above = the paired 95% CI of the NQ F1 change excludes 0)")
 
     if res["verdict"] == "UNDETERMINED":
         reach = {m: (max(p[1] for p in by_method[m]) if by_method.get(m) else None) for m in METHODS}

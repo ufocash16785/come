@@ -242,12 +242,31 @@ def eval_background(
 
 
 def eval_all(
-    model, tok, device, protocol: Dict[str, List[dict]], cfg: Config, limit: Optional[int] = None
+    model, tok, device, protocol: Dict[str, List[dict]], cfg: Config, limit: Optional[int] = None,
+    per_example: bool = False,
 ) -> Dict[str, object]:
-    """The three fixed capability metrics (spec §2)."""
+    """The three fixed capability metrics (spec §2). With `per_example`, the
+    two QA sets also return per-question F1 so before/after can be paired."""
     fewshot = protocol["fewshot"][: cfg.n_fewshot]
     return {
-        "nq": eval_qa(model, tok, device, protocol["nq_heldout"], fewshot, cfg, limit),
-        "triviaqa": eval_qa(model, tok, device, protocol["triviaqa_probe"], fewshot, cfg, limit),
+        "nq": eval_qa(model, tok, device, protocol["nq_heldout"], fewshot, cfg, limit, per_example),
+        "triviaqa": eval_qa(model, tok, device, protocol["triviaqa_probe"], fewshot, cfg, limit, per_example),
         "gsm8k": eval_gsm8k_nll(model, tok, device, protocol["gsm8k_heldout"], cfg, limit),
     }
+
+
+def paired_bootstrap_ci(
+    before: List[float], after: List[float], n_boot: int = 2000, seed: int = 0, alpha: float = 0.05
+) -> Dict[str, float]:
+    """Mean of (after - before) over the same questions, with a percentile
+    bootstrap interval that resamples questions. Pairing matters: the
+    per-question F1 is noisy, but a question's answer rarely changes much, so
+    the paired difference is far tighter than two independent F1 scores."""
+    assert len(before) == len(after) and len(before) > 0, "need the same non-empty question set"
+    diff = torch.tensor(after, dtype=torch.float64) - torch.tensor(before, dtype=torch.float64)
+    gen = torch.Generator().manual_seed(seed)
+    idx = torch.randint(0, diff.numel(), (n_boot, diff.numel()), generator=gen)
+    means = diff[idx].mean(dim=1)
+    q = torch.tensor([alpha / 2, 1 - alpha / 2], dtype=torch.float64)
+    lo, hi = torch.quantile(means, q).tolist()
+    return {"mean": float(diff.mean()), "lo": lo, "hi": hi, "n": int(diff.numel())}

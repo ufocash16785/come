@@ -55,3 +55,13 @@ def test_eval_qa_reports_stopped_pct():
     qa = [{"question": f"q{i}?", "answers": ["a"]} for i in range(6)]
     out = eval_qa(model, tok, device, qa, qa[:2], cfg)
     assert 0.0 <= out["stopped_pct"] <= 100.0 and out["n"] == 6
+
+
+def test_nll_increase_interpolation_with_first_sweep_numbers():
+    # LoRA 3e-5 and 1e-4: (gain, GSM8K NLL increase over the 0.7334 baseline)
+    pts = [(3e-5, 1.21, 0.7543 - 0.7334), (1e-4, 3.59, 0.8627 - 0.7334)]
+    assert interpolate_drop(healthy_branch(pts), 3.0) == pytest.approx(0.1024, abs=1e-3)
+    # full FT low-lr branch: forgetting is ~0 or negative, nothing bracketed at +3
+    ft = [(3e-7, 8.69, 0.7157 - 0.7334), (5e-7, 14.35, 0.7189 - 0.7334), (1e-6, 23.80, 0.7361 - 0.7334)]
+    assert interpolate_drop(healthy_branch(ft), 3.0) is None
+    assert interpolate_drop(healthy_branch(ft), 10.0) == pytest.approx(-0.0177 + (10 - 8.69) / (14.35 - 8.69) * (0.7189 - 0.7157), abs=1e-4)

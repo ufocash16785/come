@@ -90,3 +90,39 @@ def test_newline_early_stop_does_not_change_scored_text():
     assert n_with_newline > 0, "test is vacuous: no row generated a newline"
     assert stopped.shape[1] <= free.shape[1]
     assert first_lines(stopped) == first_lines(free)
+
+
+def test_paired_bootstrap_ci():
+    from evaluate import paired_bootstrap_ci
+
+    same = paired_bootstrap_ci([10.0, 20.0, 30.0], [10.0, 20.0, 30.0])
+    assert same["mean"] == 0.0 and same["lo"] == 0.0 and same["hi"] == 0.0
+    shift = paired_bootstrap_ci([float(i) for i in range(100)], [float(i) + 2.0 for i in range(100)])
+    assert shift["mean"] == 2.0 and shift["lo"] == 2.0 and shift["hi"] == 2.0  # constant shift: no spread
+    g = torch.Generator().manual_seed(0)
+    before = (torch.rand(1000, generator=g) * 100).tolist()
+    noisy = [b + float(x) for b, x in zip(before, torch.randn(1000, generator=g) * 20)]
+    ci = paired_bootstrap_ci(before, noisy, seed=1)
+    assert ci["lo"] < 0.0 < ci["hi"] and ci["hi"] - ci["lo"] < 6.0  # 20/sqrt(1000)*3.9 ~ 2.5 wide
+    assert ci["n"] == 1000
+    with pytest.raises(AssertionError):
+        paired_bootstrap_ci([1.0], [1.0, 2.0])
+
+
+def test_eval_all_per_example_flag():
+    from backbone import load_backbone
+    from config import Config
+    from evaluate import eval_all
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, eval_batch_size=4, max_new_tokens=3).validate()
+    model, tok, device = load_backbone(cfg, dry_run=True)
+    qa = [{"question": f"q{i}?", "answers": ["a"]} for i in range(5)]
+    protocol = {
+        "fewshot": qa[:2], "nq_heldout": qa, "triviaqa_probe": qa[:3],
+        "gsm8k_heldout": [{"question": "1+1", "answer": "2\n#### 2"}],
+    }
+    plain = eval_all(model, tok, device, protocol, cfg)
+    paired = eval_all(model, tok, device, protocol, cfg, per_example=True)
+    assert "per_example_f1" not in plain["nq"]
+    assert len(paired["nq"]["per_example_f1"]) == 5 and len(paired["triviaqa"]["per_example_f1"]) == 3
+    assert paired["nq"]["f1"] == plain["nq"]["f1"]

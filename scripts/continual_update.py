@@ -36,7 +36,7 @@ from continual import (
     tfidf_top_slots,
 )
 from data import TokenStream, sha256_file
-from evaluate import eval_all, eval_qa
+from evaluate import eval_all, eval_qa, paired_bootstrap_ci
 from parallel_mount import load_memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
@@ -45,7 +45,7 @@ def measure(model, tok, device, protocol, cfg, limit=None, new_idx=None) -> dict
     """Forgetting probes (NQ / TriviaQA-probe / GSM8K, capped at `limit`)
     plus the written-fact set: all of triviaqa_new, or just `new_idx`."""
     t0 = time.time()
-    m = eval_all(model, tok, device, protocol, cfg, limit)
+    m = eval_all(model, tok, device, protocol, cfg, limit, per_example=True)
     facts = protocol["triviaqa_new"]
     if new_idx is not None:
         facts = [facts[i] for i in new_idx]
@@ -76,7 +76,7 @@ def before_cache_path(ckpt_path: Path, protocol, cfg) -> Path:
     h = hashlib.sha256()
     h.update(sha256_file(ckpt_path).encode())
     key = {
-        "version": 2,
+        "version": 3,  # 3: per-question F1 stored for the paired bootstrap
         "files": {k: v["sha256"] for k, v in protocol["_manifest"]["files"].items()},
         "backbone": cfg.backbone_name,
         "dtype": cfg.backbone_dtype,
@@ -170,6 +170,7 @@ def main() -> int:
         new_idx = None if final else spread(min(facts_seen, len(before_pe)), sub)
         m = measure(model, tok, device, protocol, cfg, limit, new_idx)
         pe = m["triviaqa_new"].pop("per_example_f1")
+        per_ex = {k: m[k].pop("per_example_f1", None) for k in ("nq", "triviaqa")}
         idx = new_idx if new_idx is not None else list(range(len(pe)))
         ref_new = mean([before_pe[i] for i in idx])
         nq0 = ref["nq"]["f1"]
@@ -198,6 +199,13 @@ def main() -> int:
             point["new_f1_gain_by_stream_quarter"] = [
                 mean(pe[a : a + q]) - mean(before_pe[a : a + q]) for a in range(0, q * 4, q) if a < len(pe)
             ]
+            # forgetting probes, paired question by question against the pre-write run
+            point["per_example"] = per_ex
+            for key in ("nq", "triviaqa"):
+                b_pe = before[key].get("per_example_f1")
+                point[f"{key}_f1_delta_ci"] = (
+                    paired_bootstrap_ci(b_pe, per_ex[key]) if b_pe is not None and per_ex[key] is not None else None
+                )
         curve.append(point)
         scope = "full" if limit is None else f"{len(idx)} seen facts, first {limit}/probe set"
         print(
@@ -207,6 +215,13 @@ def main() -> int:
         if final:
             quarters = " ".join(f"{g:+.1f}" for g in point["new_f1_gain_by_stream_quarter"])
             print(f"[stage3:{args.method}] new-fact gain by stream quarter (early -> late): {quarters}")
+            for key, label in (("nq", "NQ"), ("triviaqa", "probe")):
+                ci = point[f"{key}_f1_delta_ci"]
+                if ci is not None:
+                    print(
+                        f"[stage3:{args.method}] {label} F1 change (paired, 95% CI): "
+                        f"{ci['mean']:+.2f} [{ci['lo']:+.2f}, {ci['hi']:+.2f}] over {ci['n']} questions"
+                    )
         return point
 
     for start in range(0, len(facts), cfg.fact_batch_size):

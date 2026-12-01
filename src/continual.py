@@ -23,7 +23,10 @@ from backbone import TokenizerAdapter
 from config import Config
 from parallel_mount import ParallelMemoryFFN, decoder_layers
 
-UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam")
+UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft")
+# backbone_ft is the counterpart of memory_adam: AdamW on every backbone
+# parameter with the memory branch frozen. full_ft trains both, so
+# full_ft vs backbone_ft vs memory_adam shows where full FT's result comes from.
 # memory_adam is a diagnostic, not one of the three stage 3 baselines: it
 # updates every parameter of the memory branch with AdamW. It answers
 # "can this branch, mounted at this layer, store the facts at all?" with the
@@ -172,6 +175,11 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
     elif method == "lora":
         params = apply_lora(model, cfg)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_lora, weight_decay=0.0)
+    elif method == "backbone_ft":
+        params = [p for n, p in model.named_parameters() if ".memory." not in n]
+        for p in params:
+            p.requires_grad_(True)
+        opt = torch.optim.AdamW(params, lr=cfg.update_lr_backbone_ft, weight_decay=0.0)
     elif method == "memory_adam":
         params = [p for w in mounted.values() for p in w.memory.parameters()]
         for p in params:

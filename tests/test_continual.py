@@ -156,3 +156,23 @@ def test_eval_qa_reports_generated_token_count():
     qa = [{"question": f"q{i}?", "answers": ["a"]} for i in range(6)]
     out = eval_qa(model, tok, device, qa, qa[:2], cfg)
     assert 1.0 <= out["gen_tokens_mean"] <= cfg.max_new_tokens
+
+
+def test_backbone_ft_trains_the_backbone_and_leaves_the_branch_alone():
+    cfg, model, tok, device, mounted = _setup()
+    params, opt = setup_method(model, mounted, cfg, "backbone_ft")
+    trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+    assert trainable and all(".memory." not in n for n in trainable)
+    assert any("self_attn" in n for n in trainable) and any("orig_ffn" in n for n in trainable)
+    snapshot = {n: p.detach().clone() for n, p in model.named_parameters()}
+    batch = make_fact_batch(tok, FACTS, device)
+    opt.zero_grad()
+    fact_loss(model, batch).backward()
+    opt.step()
+    moved = [n for n, p in model.named_parameters() if not torch.equal(p.detach(), snapshot[n])]
+    assert moved and all(".memory." not in n for n in moved)
+    # full_ft = backbone_ft + memory_adam, in parameter count
+    n_full = sum(p.numel() for p in setup_method(model, mounted, cfg, "full_ft")[0])
+    n_back = sum(p.numel() for p in setup_method(model, mounted, cfg, "backbone_ft")[0])
+    n_mem = sum(p.numel() for p in setup_method(model, mounted, cfg, "memory_adam")[0])
+    assert n_full == n_back + n_mem

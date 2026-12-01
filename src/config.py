@@ -93,6 +93,7 @@ class Config:
     update_lr_lora: float = 1e-4
     update_lr_sparse: float = 2.0
     update_lr_memory_adam: float = 3e-4
+    update_lr_backbone_ft: float = 1e-6
     lora_rank: int = 16
     lora_alpha: float = 32.0
     lora_targets: List[str] = field(default_factory=lambda: ["q_proj", "v_proj"])
