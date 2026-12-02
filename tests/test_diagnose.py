@@ -207,3 +207,71 @@ def test_seed_base_keys_kmeans_keeps_the_scale_and_shape():
     seed_base_keys_kmeans(layer, q, seed=0)
     assert bank.keys1.shape == before.shape and not torch.equal(bank.keys1, before)
     assert torch.allclose(bank.keys1[0].norm(dim=-1), torch.full_like(bank.keys1[0].norm(dim=-1), scale), atol=1e-4)
+
+
+def test_read_mask_silences_the_branch_in_the_forward_value():
+    from backbone import load_backbone
+    from config import Config
+    from continual import make_fact_batch
+    from parallel_mount import mount_memory, set_memory_enabled
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, mount_layer_indices=[1, 2]).validate()
+    model, tok, device = load_backbone(cfg, dry_run=True)
+    mounted = mount_memory(model, cfg)
+    for w in mounted.values():
+        w.memory.eval()
+        torch.nn.init.normal_(w.memory.banks[0].w_up.weight, std=0.1)
+    batch = make_fact_batch(tok, [{"question": "who wrote it", "answers": ["me"]}], device)
+    kw = dict(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+    with torch.no_grad():
+        on = model(**kw).logits
+        set_memory_enabled(mounted, False)
+        off = model(**kw).logits
+        set_memory_enabled(mounted, True)
+        T = batch["input_ids"].shape[1]
+        for w in mounted.values():
+            w.read_mask = torch.zeros(1, T, 1, device=device)
+        silent = model(**kw).logits
+        for w in mounted.values():
+            w.read_mask = torch.ones(1, T, 1, device=device)
+        ones = model(**kw).logits
+        for w in mounted.values():
+            w.read_mask = torch.zeros(1, T + 5, 1, device=device)  # a different length is ignored (decode steps)
+        other = model(**kw).logits
+    assert not torch.equal(on, off)
+    assert torch.equal(silent, off) and torch.equal(ones, on) and torch.equal(other, on)
+
+
+def test_silence_hook_masks_the_prefix_of_left_padded_prompts():
+    from continual import make_silence_hook
+
+    class W:
+        read_mask = "unset"
+
+    mounted = {0: W()}
+    hook = make_silence_hook(mounted, 3)
+    ids = torch.zeros(2, 7, dtype=torch.long)
+    mask = torch.tensor([[0, 0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1]])
+    hook(ids, mask)
+    assert mounted[0].read_mask[..., 0].tolist() == [[1, 1, 0, 0, 0, 1, 1], [0, 0, 0, 1, 1, 1, 1]]
+    hook(None, None)
+    assert mounted[0].read_mask is None
+
+
+def test_silenced_prompt_tokens_matches_the_prefix_roles_and_eval_calls_the_hook():
+    from backbone import load_backbone
+    from config import Config
+    from continual import silenced_prompt_tokens, token_roles
+    from evaluate import eval_qa
+
+    tok, fact = _CharTok(), {"question": "who?", "answers": ["me"]}
+    shots = [{"question": "a", "answers": ["b"]}, {"question": "c", "answers": ["d"]}]
+    roles = token_roles(tok, fact, shots)
+    assert silenced_prompt_tokens(tok, shots) == roles.count(0) + roles.count(1)
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, max_new_tokens=2, eval_batch_size=2).validate()
+    model, btok, device = load_backbone(cfg, dry_run=True)
+    calls = []
+    model.pre_generate_hook = lambda ids, mask: calls.append(None if ids is None else tuple(ids.shape))
+    eval_qa(model, btok, device, [{"question": "q", "answers": ["a"]}] * 3, shots, cfg)
+    assert calls[-1] is None and sum(c is not None for c in calls) == 2  # 3 questions, batches of 2

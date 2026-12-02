@@ -116,6 +116,9 @@ class Config:
     # "all": every position of the written prompt sends gradient into the memory branch.
     # "qa":  only the target question, its "\nA:" and the answer do; few-shot examples and
     #        the "Q:" tag (identical in every prompt) are read through but not written through.
+    # "qa_gated": like "qa", and the branch is also silent at the other positions in the forward
+    #        pass (during the write and in the QA evaluations of the run): no collateral output on
+    #        positions the write never optimised. GSM8K NLL is measured with the branch fully on.
     write_positions: str = "all"
     sparse_df_source: str = "background"
     tfidf_background_batches: int = 200
@@ -186,7 +189,7 @@ class Config:
         assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
         assert self.memory_adam_scope in {"all", "values"}
         assert self.sparse_df_source in {"background", "stream"}
-        assert self.write_positions in {"all", "qa"}
+        assert self.write_positions in {"all", "qa", "qa_gated"}
         assert not self.write_shots_mix or self.write_fewshot, "write_shots_mix requires write_fewshot=true"
         self.init_total_experts = sum(m * m for m in self.bank_grid_sides)
         cap = self.max_total_experts if self.allow_large_memory else min(

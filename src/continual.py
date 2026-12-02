@@ -98,6 +98,34 @@ def write_position_mask(roles: torch.Tensor) -> torch.Tensor:
     return torch.isin(roles, torch.tensor(WRITE_ROLE_IDS)).unsqueeze(-1)
 
 
+def silenced_prompt_tokens(tok: TokenizerAdapter, fewshot: List[dict]) -> int:
+    """Length of the QA prompt prefix a gated branch is silent on: header, few-shot
+    examples and the "Q:" tag of the target question."""
+    full = build_qa_prompt(fewshot, "x")
+    tail = "Q: x\nA:"
+    return len(tok.encode(full[: len(full) - len(tail)])) + len(tok.encode("Q:"))
+
+
+def make_silence_hook(mounted: Dict[int, ParallelMemoryFFN], n_silent: int):
+    """`model.pre_generate_hook` for eval_qa: called with the left-padded prompt batch
+    (ids, attention_mask) before each generate, and with (None, None) when the evaluation
+    ends. Silences the branch on the first `n_silent` real tokens of every prompt."""
+
+    def hook(ids, mask) -> None:
+        if ids is None:
+            for w in mounted.values():
+                w.read_mask = None
+            return
+        pad = (mask == 0).sum(dim=1, keepdim=True)  # left padding
+        pos = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0)
+        silent = (pos >= pad) & (pos < pad + n_silent)
+        m = (~silent).unsqueeze(-1).float()
+        for w in mounted.values():
+            w.read_mask = m
+
+    return hook
+
+
 def mixed_shots(fewshot: List[dict], first_index: int, n: int, counts=(0, 2, 5)) -> List[List[dict]]:
     """Per-fact shot lists for cfg.write_shots_mix: the fact at global stream
     index i is written with the first counts[i % len(counts)] shots (0 = no

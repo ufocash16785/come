@@ -35,8 +35,10 @@ from continual import (
     make_fact_batch,
     mask_slot_gradients,
     mixed_shots,
+    make_silence_hook,
     role_batch,
     setup_method,
+    silenced_prompt_tokens,
     stream_document_frequency,
     tfidf_top_slots,
     write_position_mask,
@@ -171,6 +173,9 @@ def main() -> int:
 
     facts = protocol["triviaqa_new"]
     write_shots = protocol["fewshot"][: cfg.n_fewshot] if cfg.write_fewshot else None
+    if cfg.write_positions == "qa_gated":
+        # the QA evaluations of this run read the way the branch was written: silent on the prompt prefix
+        model.pre_generate_hook = make_silence_hook(mounted, silenced_prompt_tokens(tok, protocol["fewshot"][: cfg.n_fewshot]))
     touched = {idx: torch.zeros(w.memory.total_experts, dtype=torch.bool) for idx, w in mounted.items()}
     curve, next_eval, t0 = [], cfg.eval_every_facts, time.time()
 
@@ -257,10 +262,13 @@ def main() -> int:
         fact_chunk = facts[start : start + cfg.fact_batch_size]
         per_fact = mixed_shots(write_shots, start, len(fact_chunk)) if cfg.write_shots_mix else None
         batch = make_fact_batch(tok, fact_chunk, device, write_shots, per_fact)
-        if cfg.write_positions == "qa":
+        if cfg.write_positions in ("qa", "qa_gated"):
             mask = write_position_mask(role_batch(tok, fact_chunk, write_shots, per_fact)).to(device)
             for w in mounted.values():
-                w.grad_mask = mask
+                if cfg.write_positions == "qa":
+                    w.grad_mask = mask
+                else:
+                    w.read_mask = mask.float()
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}
@@ -287,6 +295,7 @@ def main() -> int:
             opt.step()
         for w in mounted.values():
             w.grad_mask = None  # evaluation and the next batch start unmasked
+            w.read_mask = None
 
         seen = min(start + cfg.fact_batch_size, len(facts))
         if seen >= next_eval and seen < len(facts):

@@ -161,9 +161,14 @@ def eval_qa(
     stopped_n = 0
     gen_tokens = 0
     samples = {}
+    # optional instrumentation: `model.pre_generate_hook(ids, mask)` before every generate batch and
+    # `(None, None)` after the last one (used to silence the memory branch on part of the prompt)
+    pre_generate_hook = getattr(model, "pre_generate_hook", None)
     for start in range(0, len(order), cfg.eval_batch_size):
         idxs = order[start : start + cfg.eval_batch_size]
         ids, mask = _pad([prompts[i] for i in idxs], tok.pad_token_id, left=True, device=device)
+        if pre_generate_hook is not None:
+            pre_generate_hook(ids, mask)
         out = model.generate(
             input_ids=ids,
             attention_mask=mask,
@@ -193,6 +198,8 @@ def eval_qa(
             f1_sum += f1
             f1_each[i] = 100.0 * f1
             em_sum += em
+    if pre_generate_hook is not None:
+        pre_generate_hook(None, None)
     n = max(len(examples), 1)
     out = {
         "f1": 100.0 * f1_sum / n,

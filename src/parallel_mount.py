@@ -33,12 +33,18 @@ class ParallelMemoryFFN(nn.Module):
         # forward value is unchanged, but a write sends no gradient through that
         # position (cfg.write_positions). Set per batch by the caller, then cleared.
         self.grad_mask = None
+        # [B, T, 1] float or None. Multiplies the branch output (forward value AND gradient): the
+        # branch is silent at positions where it is 0. Applied only to a pass whose length is T
+        # (the prompt pass of generate; one-token decode steps are left alone).
+        self.read_mask = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.orig_ffn(x)
         if not self.memory_enabled:
             return out
         delta = self.memory.forward_delta(x.to(torch.float32))
+        if self.read_mask is not None and self.read_mask.shape[1] == delta.shape[1]:
+            delta = delta * self.read_mask.to(delta.dtype)
         if self.grad_mask is not None:
             delta = torch.where(self.grad_mask, delta, delta.detach())
         return out + delta.to(out.dtype)
