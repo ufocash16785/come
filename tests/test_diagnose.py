@@ -275,3 +275,27 @@ def test_silenced_prompt_tokens_matches_the_prefix_roles_and_eval_calls_the_hook
     model.pre_generate_hook = lambda ids, mask: calls.append(None if ids is None else tuple(ids.shape))
     eval_qa(model, btok, device, [{"question": "q", "answers": ["a"]}] * 3, shots, cfg)
     assert calls[-1] is None and sum(c is not None for c in calls) == 2  # 3 questions, batches of 2
+
+
+def test_collect_queries_can_leave_out_the_answer_tokens():
+    from backbone import load_backbone
+    from config import Config
+    from continual import encode_fact
+    from parallel_mount import mount_memory
+
+    spec = importlib.util.spec_from_file_location("make_kmeans_branch", ROOT / "scripts" / "make_kmeans_branch.py")
+    mk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mk)
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, mount_layer_indices=[1, 2]).validate()
+    model, tok, device = load_backbone(cfg, dry_run=True)
+    mounted = mount_memory(model, cfg)
+    for w in mounted.values():
+        w.memory.eval()
+    qa = [{"question": "who wrote it", "answers": ["me"]}, {"question": "where", "answers": ["here now"]}]
+    shots = [{"question": "a", "answers": ["b"]}]
+    full = mk.collect_queries(model, mounted, tok, device, [], qa, shots)
+    slim = mk.collect_queries(model, mounted, tok, device, [], qa, shots, skip_answers=True)
+    n_answer = sum(len(encode_fact(tok, f, s)[0]) - encode_fact(tok, f, s)[1] for s in (None, shots) for f in qa)
+    for idx in mounted:
+        assert full[idx].shape[0] - slim[idx].shape[0] == n_answer
