@@ -1,0 +1,45 @@
+`torch_dtype` is deprecated! Use `dtype` instead!
+[diagnose] warm-up branch qwen05b_base_warmup.pt  vs  final branch qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix
+
+[diagnose] layer 12: 9587/65536 slots changed; parameter drift
+    keys    |delta|=0  |init|=49.05  relative=0
+    query   |delta|=0  |init|=81.13  relative=0
+    w_down  |delta|=218  |init|=281.6  relative=0.774
+    w_up    |delta|=589.5  |init|=136.5  relative=4.32
+    set            delta/FFN norm (mean p50 p95)        sel. on changed slots   top-k overlap warm-up vs final
+    facts_early    0.8597 0.7160 1.2825  (warm-up mean 0.3675)    99.9%                 1.000
+    facts_late     0.8433 0.7247 1.2213  (warm-up mean 0.3517)    99.9%                 1.000
+    nq             0.8236 0.6492 1.3628  (warm-up mean 0.3646)    99.8%                 1.000
+    probe          0.8612 0.7188 1.3197  (warm-up mean 0.3653)    99.8%                 1.000
+    share of changed slots that NQ tokens also select: 22.6%
+    token roles (write pressure is measured on the facts at the warm-up state)
+    context set    role       tokens   delta/FFN (warm-up)   sel. on changed   mean |dw_up| sel.   change share   write pressure
+    bare    facts  template      640   1.4118 (0.6802)      100.0%           7.098           17.7%          48.8%
+    bare    facts  question     2369   0.7442 (0.3031)       99.9%           7.39           68.1%          29.5%
+    bare    facts  answer        510   0.6430 (0.2159)       99.8%           7.164           14.2%          21.6%
+    bare    nq     template      320   1.4357 (0.6918)      100.0%           7.119           24.6%              -
+    bare    nq     question      642   0.6096 (0.2712)       99.8%           7.364           51.1%              -
+    bare    nq     answer        318   0.6398 (0.2241)       99.5%           7.047           24.2%              -
+    5shot   facts  shots       13440   0.7191 (0.2401)      100.0%           7.215           79.0%          39.5%
+    5shot   facts  template      640   0.8271 (0.3268)      100.0%           7.27            3.8%          23.7%
+    5shot   facts  question     2369   0.6268 (0.1799)       99.8%           7.362           14.2%          21.2%
+    5shot   facts  answer        510   0.6862 (0.1907)       99.7%           7.192            3.0%          15.5%
+    5shot   nq     shots        6720   0.7191 (0.2401)      100.0%           7.215           84.0%              -
+    5shot   nq     template      320   0.8557 (0.3177)       99.9%           7.267            4.0%              -
+    5shot   nq     question      642   0.5550 (0.1135)       99.0%           7.314            8.1%              -
+    5shot   nq     answer        318   0.6591 (0.1855)       99.1%           6.98            3.8%              -
+    grid usage, bank 0 (256x256); changed slots touch 252/256 rows (busiest 1% hold 6.7% of the change) and 255/256 cols (6.0%)
+    context set     rows eff/used  top1%    cols eff/used  top1%    distinct rows, cols per top-k    slots eff share  top1%
+    bare    facts     48.4/227    34.8%     41.3/244    39.5%    4.71, 4.04 of 8                  0.81%         90.0%
+    bare    nq        38.3/202    40.1%     51.1/214    31.5%    4.18, 4.55 of 8                  0.70%         92.3%
+    5shot   facts     48.9/232    30.2%     57.8/246    25.0%    4.33, 4.26 of 8                  1.02%         87.6%
+    5shot   nq        48.6/210    30.3%     57.9/223    24.1%    4.32, 4.26 of 8                  0.97%         88.5%
+
+[diagnose] dose-response: branch = warm-up + alpha * (final - warm-up)
+    alpha=branch_off  fact F1= 20.31  NQ F1= 12.54  (8.7s)
+    alpha=       0.0  fact F1= 20.28  NQ F1= 13.55  (7.9s)
+    alpha=      0.25  fact F1= 23.27  NQ F1= 12.83  (7.8s)
+    alpha=       0.5  fact F1= 28.74  NQ F1= 12.60  (7.8s)
+    alpha=       1.0  fact F1= 33.80  NQ F1= 12.57  (6.7s)
+
+[diagnose] wrote /home/cash/projects/come_new/results/diagnose.jsonl
