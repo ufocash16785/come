@@ -28,6 +28,10 @@ from backbone import load_backbone
 from continual import (
     SPARSE_METHODS,
     UPDATE_METHODS,
+    segment_edges,
+    segment_of,
+    snapshot_params,
+    subtract_segment_delta,
     build_optimizer,
     background_document_frequency,
     batch_slot_counts,
@@ -115,7 +119,16 @@ def main() -> int:
         "--save-branch", action="store_true",
         help="save the final memory-branch weights to checkpoints/<run_id>_final.pt (input of scripts/diagnose_branch.py)",
     )
+    parser.add_argument(
+        "--skip-segment", type=int, choices=range(4), default=None,
+        help="revocation reference: never write the facts of this stream quarter (the other batches are unchanged)",
+    )
+    parser.add_argument(
+        "--revoke-segment", type=int, choices=range(4), default=None,
+        help="after the full stream, subtract that quarter's own weight change and measure again (second record, run_id + _revoked)",
+    )
     args = parser.parse_args()
+    assert args.skip_segment is None or args.revoke_segment is None, "use --skip-segment and --revoke-segment in separate runs"
     cfg = build_config(args)
     if args.dry_run:
         cfg.fact_batch_size, cfg.update_steps_per_batch = 4, 2
@@ -176,6 +189,10 @@ def main() -> int:
     if cfg.write_positions == "qa_gated":
         # the QA evaluations of this run read the way the branch was written: silent on the prompt prefix
         model.pre_generate_hook = make_silence_hook(mounted, silenced_prompt_tokens(tok, protocol["fewshot"][: cfg.n_fewshot]))
+    fact_edges = segment_edges(len(facts), cfg.fact_batch_size)
+    if args.revoke_segment is not None:
+        assert fact_edges[args.revoke_segment] < fact_edges[args.revoke_segment + 1], "empty segment"
+    snap_a = snap_b = None
     touched = {idx: torch.zeros(w.memory.total_experts, dtype=torch.bool) for idx, w in mounted.items()}
     curve, next_eval, t0 = [], cfg.eval_every_facts, time.time()
 
@@ -225,6 +242,12 @@ def main() -> int:
             ]
             # the gain itself, paired question by question over all written facts
             point["new_f1_gain_ci"] = paired_bootstrap_ci(before_pe, pe)
+            # gain per stream segment (batch-aligned quarters) and the raw per-fact F1, for revoke_report.py
+            point["new_f1_per_fact"] = pe
+            point["gain_by_segment"] = [
+                paired_bootstrap_ci(before_pe[a:b], pe[a:b]) if b > a else None
+                for a, b in zip(fact_edges[:-1], fact_edges[1:])
+            ]
             # forgetting probes, paired question by question against the pre-write run
             point["per_example"] = per_ex
             for key in ("nq", "triviaqa"):
@@ -244,6 +267,8 @@ def main() -> int:
         if final:
             quarters = " ".join(f"{g:+.1f}" for g in point["new_f1_gain_by_stream_quarter"])
             print(f"[stage3:{args.method}] new-fact gain by stream quarter (early -> late): {quarters}")
+            segs = " ".join("n/a" if g is None else f"{g['mean']:+.1f}" for g in point["gain_by_segment"])
+            print(f"[stage3:{args.method}] gain by write segment {fact_edges} (early -> late): {segs}")
             gci = point["new_f1_gain_ci"]
             print(
                 f"[stage3:{args.method}] written-fact gain (paired, 95% CI): "
@@ -259,6 +284,14 @@ def main() -> int:
         return point
 
     for start in range(0, len(facts), cfg.fact_batch_size):
+        seg = segment_of(start, fact_edges)
+        if args.revoke_segment is not None:
+            if start == fact_edges[args.revoke_segment] and snap_a is None:
+                snap_a = snapshot_params(params)  # weights just before the segment
+            if start == fact_edges[args.revoke_segment + 1] and snap_b is None:
+                snap_b = snapshot_params(params)  # weights just after it
+        if args.skip_segment == seg:
+            continue  # the reference run never writes this segment
         fact_chunk = facts[start : start + cfg.fact_batch_size]
         per_fact = mixed_shots(write_shots, start, len(fact_chunk)) if cfg.write_shots_mix else None
         batch = make_fact_batch(tok, fact_chunk, device, write_shots, per_fact)
@@ -302,6 +335,8 @@ def main() -> int:
             record(seen, loss_val, final=False)
             next_eval += cfg.eval_every_facts
 
+    if args.revoke_segment is not None and snap_b is None:
+        snap_b = snapshot_params(params)  # the revoked segment was the last one
     final = record(len(facts), loss_val, final=True)
     slots_touched = {str(k): int(v.sum()) for k, v in touched.items()} if args.method in SPARSE_METHODS else None
     if slots_touched:
@@ -314,25 +349,37 @@ def main() -> int:
         torch.save({"memory": memory_state_dict(mounted), "run_id": run_id, "config": cfg.to_dict()}, out)
         print(f"[stage3] saved final branch to {out}")
 
-    path = write_result(
-        {
+    def result(rid: str, fin: dict, crv: list, extra: dict) -> dict:
+        return {
             "stage": "stage3_continual",
-            "run_id": run_id,
+            "run_id": rid,
             "method": args.method,
             "backbone": cfg.backbone_name,
             "dry_run": args.dry_run,
             "trainable_params": n_trainable,
             "before": before,
             "before_subset": before_sub if sub is not None else None,
-            "final": {k: v for k, v in final.items() if k != "metrics"},
-            "curve": curve,
+            "final": {k: v for k, v in fin.items() if k != "metrics"},
+            "curve": crv,
             "slots_touched": slots_touched,
             "data_manifest": protocol["_manifest"]["files"],
             "config": cfg.to_dict(),
-        },
-        args.dry_run,
-    )
+            "segments": {"edges": fact_edges, "skip": args.skip_segment, "revoke": args.revoke_segment, **extra},
+        }
+
+    path = write_result(result(run_id, final, curve, {}), args.dry_run)
     print(f"[stage3] wrote {path}")
+
+    if args.revoke_segment is not None:
+        info = subtract_segment_delta(params, snap_a, snap_b)
+        print(
+            f"[stage3:{args.method}] revoked segment {args.revoke_segment} by weight subtraction: "
+            f"{info['nonzero']}/{info['numel']} elements differ, delta L2 {info['l2']:.4g}"
+        )
+        n_before = len(curve)
+        revoked = record(len(facts), float("nan"), final=True)
+        path = write_result(result(f"{run_id}_revoked", revoked, curve[n_before:], {"revoke_info": info}), args.dry_run)
+        print(f"[stage3] wrote {path}")
     return 0
 
 

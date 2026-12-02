@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 80 個通過；換機接手請先讀 §13.4） |
+| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 84 個通過；換機接手請先讀 §13.4） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -724,6 +724,51 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 
 **之後**：依學習率掃描結果決定寫入方式與掛載設計 → 實作並驗證 P1b 的「分數門檻啟用」成長 Bank（或確認加法式的遺忘可接受）→ 補階段 4 的新指標（P11）→ 移植 `growth_controller`（P2）→ 重新設計階段 4 的比較與贏的標準（P9：現行協定下 full FT 無可超越，須先拉長事實流或改贏的定義）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
 
+### 9.y 撤銷性實驗（2026-12-02 晚，使用者要求；程式只做過 dry-run，84 passed）
+
+**問的問題**：把事實流分成四段（批次對齊，`segment_edges`），寫完整條流之後只把第二段（K=1）的權重變化減掉，那一段的事實是否像「從沒寫過」，其餘三段與 NQ／probe／NLL 是否像「從沒寫過第二段的重跑」。同一個做法也用在 full FT 上：handover 先前只是推測 full FT 做不到，沒有證據（低 lr 下近乎線性，權重差相減大概可行）。**這是在測權重差相減，不是在測分支專有的機制**；Adam 的狀態有路徑依賴，所以相減不等於重跑，差多少就是要量的東西。
+
+**程式**：`continual_update.py` 新增 `--skip-segment K`（參考線：K 段從不寫，其餘批次逐位不變）與 `--revoke-segment K`（寫完整條流後，減掉 K 段「前後兩個權重快照」的差，再完整評測一次；第二筆紀錄 run_id 加 `_revoked`）。每個 final 紀錄新增 `new_f1_per_fact` 與 `gain_by_segment`。`scripts/revoke_report.py` 讀三筆紀錄印：各段增益（full／revoked／skip）、**抹除率 E**（K 段上 (full−revoked)/(full−skip)，1＝回到沒寫過，0＝完全沒減掉；對事實 bootstrap 的 CI）、其餘段 revoked−skip 與 revoked−full 的配對 CI、NQ／probe 的 revoked−skip 配對 CI、NLL 三者、delta 的非零元素比例與 L2。
+
+**指令（按順序；full 那支必須重現舊 run：branch 增益 +17.53、full FT 增益 +16.52，否則先停）**
+```
+git pull; ./run.sh -m pytest -q tests            # 應為 84 passed
+# 分支（K5a 的設定）
+./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
+  --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
+  --override write_fewshot=true --override write_shots_mix=true --override write_positions=qa --revoke-segment 1 --tag rv_km_s1
+./run.sh scripts/continual_update.py (同上，把 --revoke-segment 1 換成 --skip-segment 1，--tag skip_km_s1)
+# full FT（從純模型起算，與 ft_pure_5e7 同設定）
+./run.sh scripts/continual_update.py --method backbone_ft --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
+  --override update_lr_backbone_ft=5.0e-7 --override update_steps_per_batch=4 \
+  --override write_fewshot=true --override write_shots_mix=true --revoke-segment 1 --tag rv_ft5e7_s1
+./run.sh scripts/continual_update.py (同上，換成 --skip-segment 1，--tag skip_ft5e7_s1)
+# 讀出（run_id 要完整）
+./run.sh scripts/revoke_report.py --full qwen05b_base_memory_adam_rv_km_s1 --revoked qwen05b_base_memory_adam_rv_km_s1_revoked --skip qwen05b_base_memory_adam_skip_km_s1 --segment 1
+./run.sh scripts/revoke_report.py --full qwen05b_base_backbone_ft_rv_ft5e7_s1 --revoked qwen05b_base_backbone_ft_rv_ft5e7_s1_revoked --skip qwen05b_base_backbone_ft_skip_ft5e7_s1 --segment 1
+```
+估計：每支 15–25 分鐘，共約 1.2 小時。full FT 會在 CPU 記憶體放兩份完整權重快照（約 4 GB）。GPU 上不要同時有別的程序（K6 因 VRAM 超額使用而變慢）。**回報**：兩個 `revoke_report.py` 的原文，加上兩支 full run 的增益行（核對重現）。
+
+**判讀（事先訂定；E 是 K 段的抹除率，「其餘段」是 revoked−skip 的點估計，「NQ／probe」是 revoked−skip 的配對 CI）**
+
+| 觀察（每個方法各判一次） | 結論 |
+|---|---|
+| full 那支與舊 run 增益不同 | 管線有問題，先停，下面全部作廢 |
+| 「full − skip」在 K 段 < 2 點 | 這段沒有東西可抹除，E 無意義；改選別段或不做 |
+| E ≥ 0.8，其餘段 ≥ −3，NQ／probe 的 CI 跨 0 或在 0 以上 | **撤銷成立**：減掉 K 段後像沒寫過它，其餘保留 |
+| E ≥ 0.8，但其餘段 < −3，或 NQ／probe 的 CI 全在 0 以下 | 抹掉了，但有附帶傷害；報告要寫成代價 |
+| 0.5 ≤ E < 0.8 | 部分撤銷 |
+| E < 0.5 | 相減不能撤銷（事實不是加法式儲存，或後面的段依賴它） |
+
+| 兩個方法合起來 | 結論 |
+|---|---|
+| 分支成立、full FT 不成立或附帶傷害 | 撤銷性是分支獨有的賣點，可以當 P9 的「贏」 |
+| 兩者都成立 | 撤銷性**不是**分支獨有；剩下的差別只有 delta 的大小（非零元素比例、L2）與儲存／套用成本，報告據實寫 |
+| 分支不成立、full FT 成立 | 負面；分支的共用 slot（NQ 讀同樣約 650 個 slot）使單段撤銷不乾淨 |
+| 兩者都不成立 | 單段權重差相減在 Adam 下不可行；若要撤銷性，需要結構性隔離（每批一個 Bank，P1b） |
+
+**限制**：單一批事實、單一段（K=1，中間段）；每段約 250 題，E 的 CI 會很寬；skip 與 full 的軌跡不同（Adam 狀態），所以「revoked ≠ skip」有一部分是路徑差異，不全是相減的誤差；這個實驗不測「撤銷後再寫別的」。
+
 ### 9.x 局部性診斷：token 角色與 product key 列／行集中度（2026-12-02 新增；第一輪已回報，結果與後續見本節末）
 
 **動機**：C=1 時這一層的數學就是 PEER 論文的層（product key、softmax over top-k、單神經元專家都相同）。不同的是用法：論文整個模型從頭訓練、PEER 取代 FFN、目標是容量；本專案骨幹凍結、分支並聯在一層、目標是「寫入個別事實而不動其他知識」。PEER 的設計沒有局部性機制：每個 token 一定選出 k 個專家、softmax 權重和為 1、sigmoid 恆正，分支對任何輸入都有量級相近的輸出。既有數字與此一致（寫入後 delta/FFN 在事實 1.37、NQ 1.34；NQ 的選取 99.8% 落在被改動 slot）。以下兩項診斷用來分辨非局部性從哪裡來。**這些是假說，尚無實測。**
@@ -1413,6 +1458,7 @@ python -m venv .venv
 
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（**56 筆 stage3 run**；該檔共 66 列 = 1 筆 stage1 + 1 筆 stage2 + 56 筆 stage3 + 8 筆 overfit_probe，先前誤記為 66 筆 stage3）。
 - **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。第三輪（位置分桶）也已回報：集中同時來自「序列前段」與「問答內容」兩種效應。第四輪（query／子鍵幾何與路由介入）也已回報：子鍵長度不是原因；序列前段的 query 彼此幾乎相同（位置 0 完全相同）；重估 BatchNorm 只修掉一部分；暖身後的路由在背景語料上就有六成權重落在 1% 的 slot。四輪的總結在 §9.x 末。第五輪（K-Means 播種當成不訓練的路由介入）也已回報：在會寫入的位置上，最忙 1% slot 的加權佔比從 91% 降到 39%，背景語料從 62% 降到 12%。「K-Means 分支 + 限制寫入位置」的寫入實驗（K1、K2）已跑完並回報：K1 增益 +13.14 [+10.23,+16.00]，但 NQ 6.71、probe 17.94 比舊線差很多、GSM8K NLL 0.7362 比舊線都好；限制寫入位置有很大的獨立貢獻（K1 對 K2）。**閘門與 K5 都已跑完**：alpha=0.5 達到「贏過 full FT 3e-7」；樣本外的 K5a（lr 1.5e-3 × 8 步）增益 +17.53 [+15.04,+20.00]、NQ −0.46 [−1.72,+0.82]、probe −1.49 [−3.87,+0.92]、NLL 0.7205，與 full FT 3e-7 的配對 NQ／probe 沒有可偵測的差異；正確的同增益對照是 B2（5e-7），問答遺忘打平。K1 的損傷是劑量造成的（先前「K-Means 把傷害轉移到問答格式」「打散位址不減少干擾」的說法已撤回）。**（已於 2026-12-02 晚跑完，見 §9.x 末「R1–R3 結果」：NLL 優勢消失，問答遺忘打平）原先尚未決定**：純模型起點的 full FT 對照（判定 NLL 優勢是否只是起點人工效應）、只用題目擬合的 K-Means 對照（`make_kmeans_branch.py --fit-prompts-only`，dry-run）、對 B2 的配對；指令、事先訂定的判讀在 §9.x 末「K5 結果」，**等使用者決定**。**注意：階段 3 的「寫入前」是暖身分支開著的狀態（GSM8K NLL 0.7334），純模型是 0.7149，K-Means 線從純模型起算，跨線只比寫入後的絕對值。**
+- **2026-12-02 晚**：R1–R3 已判讀（§9.x 末）；撤銷性實驗的程式與判讀表已就緒（§9.y，84 passed，只做過 dry-run），指令已交給寶兒姐。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。

@@ -283,3 +283,34 @@ def test_mixed_shots_cycle_by_stream_position_and_label_only_answers():
     assert batch["input_ids"].shape[0] == 2
     assert (batch["labels"][:, 0] == -100).all()  # prompt start is never scored
     assert (batch["labels"] != -100).any(dim=1).all()  # every fact still has scored answer tokens
+
+
+def test_segment_edges_align_to_batches_and_cover_the_stream():
+    from continual import segment_edges, segment_of
+
+    e = segment_edges(1000, 8)
+    assert e[0] == 0 and e[-1] == 1000 and len(e) == 5
+    assert all(x % 8 == 0 for x in e[:-1]) and e == sorted(e)
+    assert [segment_of(s, e) for s in (0, e[1] - 8, e[1], e[3], 992)] == [0, 0, 1, 3, 3]
+    tiny = segment_edges(12, 4)  # 3 batches: the first segment is empty, the stream is still covered
+    assert tiny[0] == 0 and tiny[-1] == 12 and tiny[1] == 0
+
+
+def test_subtracting_a_segment_delta_removes_exactly_that_update():
+    from continual import snapshot_params, subtract_segment_delta
+
+    p = [torch.nn.Parameter(torch.zeros(5)), torch.nn.Parameter(torch.zeros(2, 3))]
+    with torch.no_grad():
+        p[0].add_(1.0)  # segment 0
+    a = snapshot_params(p)
+    with torch.no_grad():
+        p[0][2] += 0.5  # segment 1 touches one element of the first tensor only
+        p[1].add_(2.0)
+    b = snapshot_params(p)
+    with torch.no_grad():
+        p[0].add_(0.25)  # segment 2 on top
+    info = subtract_segment_delta(p, a, b)
+    assert info["numel"] == 11 and info["nonzero"] == 7
+    assert torch.allclose(p[0].detach(), torch.tensor([1.25, 1.25, 1.25, 1.25, 1.25]))
+    assert torch.equal(p[1].detach(), torch.zeros(2, 3))
+    assert abs(info["l2"] - (0.25 + 6 * 4.0) ** 0.5) < 1e-6

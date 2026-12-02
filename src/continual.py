@@ -134,6 +134,39 @@ def mixed_shots(fewshot: List[dict], first_index: int, n: int, counts=(0, 2, 5))
     return [fewshot[: min(counts[(first_index + j) % len(counts)], len(fewshot))] for j in range(n)]
 
 
+def segment_edges(n_facts: int, batch_size: int, n_seg: int = 4) -> List[int]:
+    """Fact-index edges of `n_seg` stream segments, aligned to write batches
+    (a batch never straddles two segments). Segment k is facts
+    [edges[k], edges[k+1])."""
+    n_batches = -(-n_facts // batch_size)
+    return [min((k * n_batches // n_seg) * batch_size, n_facts) for k in range(n_seg)] + [n_facts]
+
+
+def segment_of(start: int, edges: List[int]) -> int:
+    """Segment index of the write batch that starts at fact `start`."""
+    return max(k for k in range(len(edges) - 1) if edges[k] <= start)
+
+
+def snapshot_params(params) -> List[torch.Tensor]:
+    """CPU copies of the trainable tensors (a point on the update path)."""
+    return [p.detach().to("cpu", copy=True) for p in params]
+
+
+@torch.no_grad()
+def subtract_segment_delta(params, snap_before, snap_after) -> Dict[str, float]:
+    """Revoke one segment by weight subtraction: params -= (after - before).
+    Returns the size of that delta: elements, nonzero elements, L2 norm."""
+    numel = nonzero = 0
+    sq = 0.0
+    for p, a, b in zip(params, snap_before, snap_after):
+        d = (b - a).to(p.device, dtype=p.dtype)
+        p.sub_(d)
+        numel += d.numel()
+        nonzero += int((d != 0).sum())
+        sq += float(d.double().pow(2).sum())
+    return {"numel": numel, "nonzero": nonzero, "l2": math.sqrt(sq)}
+
+
 def make_fact_batch(
     tok: TokenizerAdapter, facts: List[dict], device, fewshot: Optional[List[dict]] = None,
     shots_per_fact: Optional[List[List[dict]]] = None,
