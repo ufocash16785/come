@@ -1008,7 +1008,7 @@ python -m venv .venv
 
 **狀態：佇列已清空，4090 閒置，沒有在跑的實驗。** 使用者要換一個 Claude 接手配對。
 
-- 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（66 筆 stage3 run）。
+- 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（**56 筆 stage3 run**；該檔共 66 列 = 1 筆 stage1 + 1 筆 stage2 + 56 筆 stage3 + 8 筆 overfit_probe，先前誤記為 66 筆 stage3）。
 - **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。使用者決定先做便宜的診斷（位置分桶、兩組熱門 slot 的重疊；第三輪，只做過 dry-run，**尚未交給 4090 跑**），再決定要不要重做暖身；**暖身 checkpoint 不可自行動**。結果、選項與判讀表在 §9.x 末。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。

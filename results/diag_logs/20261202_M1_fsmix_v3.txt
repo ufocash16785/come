@@ -1,0 +1,82 @@
+`torch_dtype` is deprecated! Use `dtype` instead!
+[diagnose] warm-up branch qwen05b_base_warmup.pt  vs  final branch qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix
+
+[diagnose] layer 12: 9587/65536 slots changed; parameter drift
+    keys    |delta|=0  |init|=49.05  relative=0
+    query   |delta|=0  |init|=81.13  relative=0
+    w_down  |delta|=218  |init|=281.6  relative=0.774
+    w_up    |delta|=589.5  |init|=136.5  relative=4.32
+    set            delta/FFN norm (mean p50 p95)        sel. on changed slots   top-k overlap warm-up vs final
+    facts_early    0.8597 0.7160 1.2825  (warm-up mean 0.3675)    99.9%                 1.000
+    facts_late     0.8433 0.7247 1.2213  (warm-up mean 0.3517)    99.9%                 1.000
+    nq             0.8236 0.6492 1.3628  (warm-up mean 0.3646)    99.8%                 1.000
+    probe          0.8612 0.7188 1.3197  (warm-up mean 0.3653)    99.8%                 1.000
+    share of changed slots that NQ tokens also select: 22.6%
+    token roles (write pressure is measured on the facts at the warm-up state)
+    context set    role       tokens   delta/FFN (warm-up)   sel. on changed   mean |dw_up| sel.   change share   write pressure
+    bare    facts  q_tag         256   2.5061 (1.0325)      100.0%           6.766            6.7%           8.9%
+    bare    facts  question     2369   0.7442 (0.3031)       99.9%           7.39           68.1%          29.5%
+    bare    facts  a_tag         384   0.6822 (0.4454)      100.0%           7.319           10.9%          39.9%
+    bare    facts  answer        510   0.6430 (0.2159)       99.8%           7.164           14.2%          21.6%
+    bare    nq     q_tag         128   2.5061 (1.0325)      100.0%           6.766            9.4%              -
+    bare    nq     question      642   0.6096 (0.2712)       99.8%           7.364           51.1%              -
+    bare    nq     a_tag         192   0.7220 (0.4646)      100.0%           7.354           15.3%              -
+    bare    nq     answer        318   0.6398 (0.2241)       99.5%           7.047           24.2%              -
+    5shot   facts  shots       13440   0.7191 (0.2401)      100.0%           7.215           79.0%          39.5%
+    5shot   facts  q_tag         256   0.9906 (0.3271)      100.0%           7.365            1.5%           2.8%
+    5shot   facts  question     2369   0.6268 (0.1799)       99.8%           7.362           14.2%          21.2%
+    5shot   facts  a_tag         384   0.7181 (0.3266)      100.0%           7.207            2.3%          20.9%
+    5shot   facts  answer        510   0.6862 (0.1907)       99.7%           7.192            3.0%          15.5%
+    5shot   nq     shots        6720   0.7191 (0.2401)      100.0%           7.215           84.0%              -
+    5shot   nq     q_tag         128   0.9906 (0.3271)      100.0%           7.365            1.6%              -
+    5shot   nq     question      642   0.5550 (0.1135)       99.0%           7.314            8.1%              -
+    5shot   nq     a_tag         192   0.7657 (0.3115)       99.9%           7.202            2.4%              -
+    5shot   nq     answer        318   0.6591 (0.1855)       99.1%           6.98            3.8%              -
+    grid usage, bank 0 (256x256); changed slots touch 252/256 rows (busiest 1% hold 6.7% of the change) and 255/256 cols (6.0%)
+    context set     rows eff/used  top1%    cols eff/used  top1%    distinct rows, cols per top-k    slots eff share  top1%  w.top1%
+    background       109.4/256    11.6%     96.7/256    14.4%    (from checkpoint counts)         6.73%         44.3%
+    bare    facts     48.4/227    34.8%     41.3/244    39.5%    4.71, 4.04 of 8                  0.81%         90.0%   96.3%
+    bare    nq        38.3/202    40.1%     51.1/214    31.5%    4.18, 4.55 of 8                  0.70%         92.3%   97.7%
+    5shot   facts     48.9/232    30.2%     57.8/246    25.0%    4.33, 4.26 of 8                  1.02%         87.6%   96.6%
+    5shot   nq        48.6/210    30.3%     57.9/223    24.1%    4.32, 4.26 of 8                  0.97%         88.5%   97.1%
+
+[diagnose] dose-response: branch = warm-up + alpha * (final - warm-up)
+    alpha=branch_off  fact F1= 20.31  NQ F1= 12.54  (9.0s)
+    alpha=       0.0  fact F1= 20.28  NQ F1= 13.55  (8.5s)
+    alpha=      0.25  fact F1= 23.27  NQ F1= 12.83  (8.4s)
+    alpha=       0.5  fact F1= 28.74  NQ F1= 12.60  (8.0s)
+    alpha=       1.0  fact F1= 33.80  NQ F1= 12.57  (6.8s)
+
+[diagnose] layer 12: hot = busiest 656 slots on 5shot/nq; 656 of them changed; they hold 8.9% of the |dw_up| mass
+[diagnose] update applied to a subset of slots (compare with alpha=0 and alpha=1 above)
+    hot 1% only      fact F1= 30.44  NQ F1= 11.88
+    other 99% only   fact F1= 24.05  NQ F1= 13.24
+
+[diagnose] layer 12: qa_hot vs bg_hot (warm-up checkpoint counts): 41.5% of the 656 slots are in both; qa_hot takes 27.8% of the background accesses
+    source          positions   tokens   on qa_hot (weighted)   on bg_hot (weighted)
+    background              0      128    25.0% ( 25.0%)         12.5% (  0.0%)
+    background            1-3      384    81.7% ( 99.2%)         85.9% ( 99.7%)
+    background           4-15     1536    68.7% ( 88.1%)         80.6% ( 94.3%)
+    background          16-63     6144    42.9% ( 57.5%)         60.5% ( 74.4%)
+    background            64+    57344    23.6% ( 32.5%)         42.9% ( 55.3%)
+    bare/facts              0      128    25.0% ( 25.0%)         12.5% (  0.0%)
+    bare/facts            1-3      384    90.3% ( 99.8%)         68.0% ( 96.4%)
+    bare/facts           4-15     1532    80.5% ( 93.7%)         69.8% ( 90.5%)
+    bare/facts          16-63     1425    72.3% ( 86.7%)         60.6% ( 82.0%)
+    bare/facts            64+       50    70.6% ( 84.5%)         58.4% ( 79.3%)
+    bare/nq                 0       64    25.0% ( 25.0%)         12.5% (  0.0%)
+    bare/nq               1-3      192    94.9% ( 99.6%)         66.7% ( 86.6%)
+    bare/nq              4-15      767    84.8% ( 94.4%)         68.2% ( 87.8%)
+    bare/nq             16-63      257    74.8% ( 89.6%)         55.5% ( 82.1%)
+    5shot/facts             0      128    25.0% ( 25.0%)         12.5% (  0.0%)
+    5shot/facts           1-3      384    96.9% ( 99.9%)         76.0% ( 99.9%)
+    5shot/facts          4-15     1536    90.9% ( 97.0%)         65.4% ( 80.7%)
+    5shot/facts         16-63     6144    91.9% ( 97.1%)         59.7% ( 78.5%)
+    5shot/facts           64+     8767    83.9% ( 91.1%)         53.0% ( 72.8%)
+    5shot/nq                0       64    25.0% ( 25.0%)         12.5% (  0.0%)
+    5shot/nq              1-3      192    96.9% ( 99.9%)         76.0% ( 99.9%)
+    5shot/nq             4-15      768    90.9% ( 97.0%)         65.4% ( 80.7%)
+    5shot/nq            16-63     3072    91.9% ( 97.1%)         59.7% ( 78.5%)
+    5shot/nq              64+     3904    85.9% ( 92.1%)         50.7% ( 70.3%)
+
+[diagnose] wrote /home/cash/projects/come_new/results/diagnose.jsonl
