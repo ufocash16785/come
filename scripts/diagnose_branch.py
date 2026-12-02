@@ -31,20 +31,32 @@ behaviour goes through the branch output. Four questions:
 
   6. token roles   Who is being written? Every token is given a role: `shots`
                    (header and few-shot examples, identical in every prompt),
-                   `template` (the "Q:" and "\nA:" of the target question),
-                   `question`, `answer`. Per role: the branch output size, how
+                   `q_tag` (the "Q:" of the target question), `question`,
+                   `a_tag` (the "\nA:" after it; its last token is the position
+                   that predicts the first answer token, so it always carries
+                   gradient and cannot be masked out of a write), `answer`.
+                   Per role: the branch output size, how
                    often its selections land on changed slots, and "write
                    pressure" = the share of ||dLoss/d(branch output)|| that falls
                    on positions of that role when a fact batch is written at the
                    warm-up state. A slot is only written through the positions
-                   that select it, so pressure on `shots` / `template` positions
+                   that select it, so pressure on `shots` / `q_tag` positions
                    is pressure on slots every other prompt also reads. Measured
                    in the bare write context and in the 5-shot context.
   7. grid usage    Product keys address slot (i, j) with score s1(i) + s2(j).
                    How many of the m rows / m columns are really in use
                    (exp(entropy)), how much the busiest 1% take, how many
                    distinct rows / columns one top-k selection spans, and how
-                   the changed slots are spread over rows / columns.
+                   the changed slots are spread over rows / columns. "w.top1%"
+                   counts each selection by its softmax weight instead of 1.
+                   The `background` row is the same statistic computed from the
+                   per-slot access counts stored in the warm-up checkpoint
+                   (background text), the like-for-like control for the QA rows.
+  8. hot / cold    hot = the busiest 1% of slots on unwritten NQ questions in
+                   the 5-shot prompt. Apply the update (final - warm-up) to the
+                   hot slots only, then to all other slots only, and score fact
+                   F1 and NQ F1. Shows whether the stored gain sits in slots
+                   every input reads or in slots specific to the facts.
 
 Role boundaries come from token counts of the prompt pieces and can be off by
 one token where the tokenizer merges across a boundary.
@@ -98,7 +110,7 @@ def token_sets(protocol: dict, n: int) -> dict:
     }
 
 
-ROLES = ("shots", "template", "question", "answer")
+ROLES = ("shots", "q_tag", "question", "a_tag", "answer")
 
 
 def token_roles(tok, fact: dict, fewshot=None) -> list:
@@ -112,7 +124,7 @@ def token_roles(tok, fact: dict, fewshot=None) -> list:
     n_pre = min(len(tok.encode("Q:")), n_prompt - n_shots)
     n_suf = min(len(tok.encode("\nA:")), n_prompt - n_shots - n_pre)
     n_q = n_prompt - n_shots - n_pre - n_suf
-    return [0] * n_shots + [1] * n_pre + [2] * n_q + [1] * n_suf + [3] * (len(seq) - n_prompt)
+    return [0] * n_shots + [1] * n_pre + [2] * n_q + [3] * n_suf + [4] * (len(seq) - n_prompt)
 
 
 def role_batch(tok, facts: list, fewshot=None) -> torch.Tensor:
@@ -130,10 +142,17 @@ def distinct_per_row(x: torch.Tensor) -> torch.Tensor:
     return (srt[:, 1:] != srt[:, :-1]).sum(-1) + 1
 
 
-def concentration(values: torch.Tensor, n: int) -> dict:
-    """How evenly `values` (ids in [0, n)) use the n bins."""
-    counts = torch.bincount(values.reshape(-1), minlength=n).double()
-    p = counts / counts.sum().clamp_min(1)
+def concentration(values: torch.Tensor, n: int, weights: torch.Tensor = None) -> dict:
+    """How evenly `values` (ids in [0, n)) use the n bins; `weights` counts
+    each value by its weight instead of 1."""
+    w = None if weights is None else weights.reshape(-1).double()
+    return concentration_counts(torch.bincount(values.reshape(-1), weights=w, minlength=n))
+
+
+def concentration_counts(counts: torch.Tensor) -> dict:
+    counts = counts.double()
+    n = counts.numel()
+    p = counts / counts.sum().clamp_min(1e-12)
     nz = p[p > 0]
     top = max(1, -(-n // 100))  # ceil(n / 100): the busiest 1%
     return {
@@ -144,9 +163,46 @@ def concentration(values: torch.Tensor, n: int) -> dict:
     }
 
 
-def grid_usage(ids: torch.Tensor, side: int, offset: int = 0) -> dict:
+def counts_grid(counts: torch.Tensor, side: int) -> dict:
+    """Row / column / slot concentration of one bank from per-slot access counts."""
+    grid = counts.reshape(side, side).double()
+    return {
+        "rows": concentration_counts(grid.sum(1)),
+        "cols": concentration_counts(grid.sum(0)),
+        "slots": concentration_counts(grid.reshape(-1)),
+    }
+
+
+def split_update(init: dict, final: dict, hot: dict) -> tuple:
+    """Two branch states: the update (final - init) applied to the slots in
+    `hot[layer]` (bool per global slot id) only, and to all other slots only.
+    Only w_up / w_down are per-slot; every other tensor is taken from `final`
+    in both states (identical to init when keys / query are frozen)."""
+    hot_only, cold_only = {}, {}
+    for layer, state in init.items():
+        offsets, running, b = {}, 0, 0
+        while f"banks.{b}.w_up.weight" in state:
+            offsets[b] = running
+            running += state[f"banks.{b}.w_up.weight"].shape[0]
+            b += 1
+        h_state, c_state = {}, {}
+        for name, t in state.items():
+            parts = name.split(".")
+            if len(parts) == 4 and parts[0] == "banks" and parts[2] in ("w_up", "w_down"):
+                off = offsets[int(parts[1])]
+                m = hot[layer][off : off + t.shape[0]].to(t.device).unsqueeze(-1)
+                h_state[name] = torch.where(m, final[layer][name], t)
+                c_state[name] = torch.where(m, t, final[layer][name])
+            else:
+                h_state[name] = c_state[name] = final[layer][name]
+        hot_only[layer], cold_only[layer] = h_state, c_state
+    return hot_only, cold_only
+
+
+def grid_usage(ids: torch.Tensor, side: int, offset: int = 0, weights: torch.Tensor = None) -> dict:
     """Row / column usage of one side x side bank. ids: [N, h, k] global slot
-    ids; selections outside this bank are ignored."""
+    ids; selections outside this bank are ignored. `weights` (same shape):
+    softmax weight of each selection, for the weighted slot concentration."""
     local = ids - offset
     valid = (local >= 0) & (local < side * side)
     rows, cols = local // side, local % side
@@ -158,6 +214,8 @@ def grid_usage(ids: torch.Tensor, side: int, offset: int = 0) -> dict:
         "slots": concentration(local[valid], side * side),
         "k": k,
     }
+    if weights is not None:
+        out["slots_weighted"] = concentration(local[valid], side * side, weights[valid])
     for name, t in (("rows", rows), ("cols", cols)):
         flat = t.reshape(-1, k)[whole]
         out[f"distinct_{name}_per_selection"] = float(distinct_per_row(flat).double().mean()) if flat.numel() else float("nan")
@@ -233,7 +291,7 @@ def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16
     layer: branch delta norm / FFN output norm per token, the selected slot
     ids per non-pad token, and the role of each of those tokens. With
     `fewshot` the facts sit in the few-shot prompt instead of the bare form."""
-    per_layer = {i: {"ratio": [], "ids": [], "roles": []} for i in mounted}
+    per_layer = {i: {"ratio": [], "ids": [], "roles": [], "w": []} for i in mounted}
     captured = {}
 
     def make_hooks(idx, w):
@@ -262,6 +320,7 @@ def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16
             roles = role_batch(tok, facts[s : s + batch_size], fewshot)[keep.cpu()]
             for idx, w in mounted.items():
                 per_layer[idx]["roles"].append(roles)
+                per_layer[idx]["w"].append([sw.float().cpu()[keep.cpu()] for sw in w.memory._step_weights])
                 per_layer[idx]["ratio"].append(captured[(idx, "ratio")][keep].cpu())
                 # one [n_tokens, h, k] tensor per chain step
                 per_layer[idx]["ids"].append([ids.cpu()[keep.cpu()] for ids in w.memory._step_indices])
@@ -340,6 +399,7 @@ def main() -> int:
     for w in mounted.values():
         w.memory.eval()
 
+    background_counts = None
     if args.dry_run and args.final:  # exercises the --final loading path on a dry-run branch
         init = memory_state_dict(mounted)
         final_blob = torch.load(args.final, map_location=device)
@@ -359,7 +419,9 @@ def main() -> int:
         assert args.final, "--final is required (run continual_update.py with --save-branch first)"
         ckpt = Path(args.init_checkpoint or ROOT / "checkpoints" / f"{cfg.run_id}_warmup.pt")
         assert ckpt.exists(), f"{ckpt} not found"
-        load_memory_state_dict(mounted, torch.load(ckpt, map_location=device)["memory"])
+        warm_blob = torch.load(ckpt, map_location=device)
+        load_memory_state_dict(mounted, warm_blob["memory"])
+        background_counts = warm_blob.get("background_counts")
         init = memory_state_dict(mounted)
         final_blob = torch.load(args.final, map_location=device)
         final = final_blob["memory"]
@@ -472,16 +534,29 @@ def main() -> int:
                 f" (busiest 1% hold {ch['rows']['top1pct_mass_share']:.1%} of the change) and {ch['cols']['touched']}/{side} cols"
                 f" ({ch['cols']['top1pct_mass_share']:.1%})"
             )
-            print("    context set     rows eff/used  top1%    cols eff/used  top1%    distinct rows, cols per top-k    slots eff share  top1%")
+            print("    context set     rows eff/used  top1%    cols eff/used  top1%    distinct rows, cols per top-k    slots eff share  top1%  w.top1%")
+            bg = None
+            if background_counts is not None:
+                bg = background_counts.get(idx, background_counts.get(str(idx)))
+            if bg is not None:
+                g = counts_grid(bg.cpu()[offset : offset + side * side], side)
+                bank_report["background"] = g
+                print(
+                    f"    background      {g['rows']['effective']:6.1f}/{g['rows']['used']:<4d}  {g['rows']['top1pct_share']:6.1%}"
+                    f"   {g['cols']['effective']:6.1f}/{g['cols']['used']:<4d}  {g['cols']['top1pct_share']:6.1%}"
+                    f"    (from checkpoint counts)        {g['slots']['effective'] / g['slots']['n']:6.2%}        {g['slots']['top1pct_share']:6.1%}"
+                )
             for (c, n), st in role_final.items():
                 ids_all = torch.cat([step for chunk in st[idx]["ids"] for step in chunk])
-                g = grid_usage(ids_all, side, offset)
+                w_all = torch.cat([step for chunk in st[idx]["w"] for step in chunk])
+                g = grid_usage(ids_all, side, offset, w_all)
                 bank_report["sets"][f"{c}/{n}"] = g
                 print(
                     f"    {c:7s} {n:6s}  {g['rows']['effective']:6.1f}/{g['rows']['used']:<4d}  {g['rows']['top1pct_share']:6.1%}"
                     f"   {g['cols']['effective']:6.1f}/{g['cols']['used']:<4d}  {g['cols']['top1pct_share']:6.1%}"
                     f"    {g['distinct_rows_per_selection']:.2f}, {g['distinct_cols_per_selection']:.2f} of {g['k']}"
                     f"                 {g['slots']['effective'] / g['slots']['n']:6.2%}        {g['slots']['top1pct_share']:6.1%}"
+                    f"  {g['slots_weighted']['top1pct_share']:6.1%}"
                 )
             layer_report["grid"][str(b)] = bank_report
             offset += side * side
@@ -515,6 +590,39 @@ def main() -> int:
         print(f"    alpha={row['alpha']!s:>10}  fact F1={f['f1']:6.2f}  NQ F1={n['f1']:6.2f}  ({row['seconds']}s)")
     set_memory_enabled(mounted, True)
     report["dose_response"] = dose
+
+    # ---- section 8: where does the gain sit -- hot slots or the rest? ----
+    hot, hot_info = {}, {}
+    for idx in mounted:
+        layer = str(idx)
+        norms = changed_slots(init, final, layer).cpu()
+        st = role_final[("5shot", "nq")][idx]
+        ids_all = torch.cat([step for chunk in st["ids"] for step in chunk]).reshape(-1)
+        counts = torch.bincount(ids_all, minlength=norms.numel())
+        top = max(1, -(-norms.numel() // 100))
+        mask = torch.zeros(norms.numel(), dtype=torch.bool)
+        mask[counts.topk(top).indices] = True
+        hot[layer] = mask
+        hot_info[layer] = {
+            "hot_slots": top,
+            "hot_slots_changed": int(((norms > 0) & mask).sum()),
+            "change_mass_in_hot": float(norms[mask].sum() / norms.sum().clamp_min(1e-12)),
+        }
+        print(
+            f"\n[diagnose] layer {idx}: hot = busiest {top} slots on 5shot/nq; {hot_info[layer]['hot_slots_changed']} of them changed;"
+            f" they hold {hot_info[layer]['change_mass_in_hot']:.1%} of the |dw_up| mass"
+        )
+    hot_only, cold_only = split_update(init, final, hot)
+    split_rows = []
+    print("[diagnose] update applied to a subset of slots (compare with alpha=0 and alpha=1 above)")
+    for name, state in (("hot 1% only", hot_only), ("other 99% only", cold_only)):
+        load_memory_state_dict(mounted, state)
+        f = eval_qa(model, tok, device, facts_eval, fewshot, cfg, limit=len(facts_eval))
+        n = eval_qa(model, tok, device, nq_eval, fewshot, cfg, limit=len(nq_eval))
+        split_rows.append({"update": name, "fact_f1": f["f1"], "nq_f1": n["f1"]})
+        print(f"    {name:15s}  fact F1={f['f1']:6.2f}  NQ F1={n['f1']:6.2f}")
+    load_memory_state_dict(mounted, final)
+    report["hot_cold"] = {"layers": hot_info, "rows": split_rows}
 
     # ---- section 5: prompt transfer ----
     if args.transfer:

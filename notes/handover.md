@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 68 個通過；換機接手請先讀 §13.4） |
+| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 70 個通過；換機接手請先讀 §13.4） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -723,7 +723,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 
 **之後**：依學習率掃描結果決定寫入方式與掛載設計 → 實作並驗證 P1b 的「分數門檻啟用」成長 Bank（或確認加法式的遺忘可接受）→ 補階段 4 的新指標（P11）→ 移植 `growth_controller`（P2）→ 重新設計階段 4 的比較與贏的標準（P9：現行協定下 full FT 無可超越，須先拉長事實流或改贏的定義）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
 
-### 9.x 局部性診斷：token 角色與 product key 列／行集中度（2026-12-02 新增；**4090 已實跑，結果見本節末**）
+### 9.x 局部性診斷：token 角色與 product key 列／行集中度（2026-12-02 新增；第一輪已回報，結果與後續見本節末）
 
 **動機**：C=1 時這一層的數學就是 PEER 論文的層（product key、softmax over top-k、單神經元專家都相同）。不同的是用法：論文整個模型從頭訓練、PEER 取代 FFN、目標是容量；本專案骨幹凍結、分支並聯在一層、目標是「寫入個別事實而不動其他知識」。PEER 的設計沒有局部性機制：每個 token 一定選出 k 個專家、softmax 權重和為 1、sigmoid 恆正，分支對任何輸入都有量級相近的輸出。既有數字與此一致（寫入後 delta/FFN 在事實 1.37、NQ 1.34；NQ 的選取 99.8% 落在被改動 slot）。以下兩項診斷用來分辨非局部性從哪裡來。**這些是假說，尚無實測。**
 
@@ -733,7 +733,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 - **grid usage**：256 列／256 行各自的有效使用數（`exp(熵)`）、最忙 1%（3 列）的佔比、一次 top-k 橫跨幾個不同的列與行、被改動 slot 在列／行上的分佈。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 68 passed
+./run.sh -m pytest -q tests                                                     # 應為 70 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<M1：..._lr3e-3_s8_values_fsmix>_final.pt
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<C2：..._lr3e-3_s8_values_ci>_final.pt
 ```
@@ -754,6 +754,62 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 讀法與限制：(1) write pressure 與 grid usage 都是在暖身狀態下量的，M1 與 C2 這兩欄逐位相同，所以兩支的差別資訊只在 `sel. on changed` 與 `delta/FFN`；(2) `shots` 有 13440 個 token、`template` 只有 640 個，每 token 的壓力 template 約為 shots 的 20 倍，「共用位置」的壓力主要在 `Q:`／`\nA:` 這些標記上；(3) 選取落在改動 slot 的比例接近 100% 不能單獨說明局部性，因為使用本來就集中（最有效 slot 佔比約 1%，最忙 1% 的 slot 佔 88–92% 的選取）；(4) 梯度範數比例不等於實際位移。**因此只支持「值得做位置限制寫入的實驗」，不是已確認的機制。** 第 4 列會動到暖身 checkpoint（重做暖身／load balance），先問使用者。
 
 注意：write pressure 是梯度範數的比例，不等於 slot 實際的位移量（同一批 8 筆事實在相同的 `shots` 位置選到相同 slot，梯度可能相加也可能相消）；「所選 slot 被改動」也只是關聯，不能證明是該 token 造成的。兩者只用來決定要不要做位置限制的寫入實驗。
+
+**第一輪結果的完整表與開發機的判讀（原始輸出在 `results/diag_logs/20261202_*.txt`；上面那段是 4090 端的摘要，兩者不一致處以這裡為準）**
+
+寫入壓力（暖身狀態下量，兩支相同）與各角色的分支輸出（M1，delta/FFN，括號內為暖身）：
+
+| 上下文／集合 | 角色 | token 數 | delta/FFN | 選取落在被改動 slot | 寫入壓力 |
+|---|---|---|---|---|---|
+| 裸／事實 | template | 640 | 1.41 (0.68) | 100.0% | 48.8% |
+| 裸／事實 | question | 2369 | 0.74 (0.30) | 99.9% | 29.5% |
+| 裸／事實 | answer | 510 | 0.64 (0.22) | 99.8% | 21.6% |
+| 5-shot／事實 | shots | 13440 | 0.72 (0.24) | 100.0% | 39.5% |
+| 5-shot／事實 | template | 640 | 0.83 (0.33) | 100.0% | 23.7% |
+| 5-shot／事實 | question | 2369 | 0.63 (0.18) | 99.8% | 21.2% |
+| 5-shot／事實 | answer | 510 | 0.69 (0.19) | 99.7% | 15.5% |
+| 5-shot／NQ | question | 642 | 0.56 (0.11) | 99.0% | — |
+| 5-shot／NQ | answer | 318 | 0.66 (0.19) | 99.1% | — |
+
+列／行與 slot 集中度（鎖 key／query，所以兩支相同，量到的是暖身 checkpoint 的路由）：
+
+| 上下文／集合 | 有效列數 | 最忙 3 列 | 有效行數 | 最忙 3 行 | 一次 top-8 的不同列、行數 | 有效 slot 比例 | 最忙 1% slot |
+|---|---|---|---|---|---|---|---|
+| 裸／事實 | 48.4 | 34.8% | 41.3 | 39.5% | 4.71、4.04 | 0.81% | 90.0% |
+| 裸／NQ | 38.3 | 40.1% | 51.1 | 31.5% | 4.18、4.55 | 0.70% | 92.3% |
+| 5-shot／事實 | 48.9 | 30.2% | 57.8 | 25.0% | 4.33、4.26 | 1.02% | 87.6% |
+| 5-shot／NQ | 48.6 | 30.3% | 57.9 | 24.1% | 4.32、4.26 | 0.97% | 88.5% |
+
+**判讀**
+
+1. **路由在 QA 文字上高度集中（照表觸發「路由問題」那一格，而且是真的）**：約 1% 的 slot（約 650 個）拿走九成左右的選取，裸上下文比 5-shot 更集中。整理者一度推測這是 5-shot 範例重複造成的假象，**裸上下文的數字否定了這個推測，已撤回**。暖身閘門在背景語料上量到的是「最忙 1% 佔 44%」，兩者差距的原因未知（文字領域不同，或量法不同），下一輪用 checkpoint 內的背景計數以同一段程式重算來對照。
+2. **寫入對沒寫過的題目加上同樣大小的輸出**：5-shot 下 question 位置的 delta/FFN 增量，事實是 +0.45、NQ 是 +0.44；所選 slot 的平均 `|Δw_up|` 在所有角色與集合都約 7.2。分支輸出的**大小**沒有選擇性（方向有沒有選擇性沒量；probe 沒跟著上升，說明效果不是完全通用的）。
+3. **寫入壓力**：`shots` + `template` = 63.2%，形式上落在「≥ 50%」那一格。但 `template` 混了 `\nA:` 讀出位置（預測答案第一個 token 的位置，梯度必然大，遮掉就寫不進去）；只看 `shots` 是 39.5%，在「無法判定」區間。角色定義太粗是整理者的疏漏，已把 `template` 拆成 `q_tag` 與 `a_tag`。
+4. **對下一步的影響**：既然內容 token 也有 99% 的選取落在被改動的 slot，只限制寫入位置不會帶來局部性。位置限制的寫入實驗**降為次要**，先弄清楚增益存在哪一類 slot。
+5. 兩支的寫入壓力與列／行表相同是設計使然（前者在暖身狀態量，後者因為路由沒變），這兩項之後只需跑一支。
+6. 尚未排除：選取次數沒有乘上 softmax 權重，熱門 slot 可能常被選到但權重很小。
+
+**第二輪（2026-12-02 新增，只做過 dry-run；background 那一列在 dry-run 沒有被執行到）**：`diagnose_branch.py` 再加三項，都不需要訓練。
+
+- grid usage 多一列 `background`：用暖身 checkpoint 裡的 `background_counts` 以同一段程式算集中度，和 QA 的數字對照。
+- grid usage 多一欄 `w.top1%`：每次選取以 softmax 權重計。
+- **hot / cold**：hot = 5-shot／NQ 上最忙的 1% slot。把更新（最終 − 暖身）只套在 hot slot、或只套在其餘 slot，各量一次事實 F1 與 NQ F1（300 題子集，雜訊約 ±2），和既有的 alpha=0、alpha=1 比。
+
+```
+./run.sh -m pytest -q tests                                                     # 應為 70 passed
+./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
+```
+
+**判讀（事先訂定；M1 的完整增益 = 33.80 − 20.28 = +13.52）**
+
+| 觀察 | 結論 | 下一步 |
+|---|---|---|
+| 只套 hot 的事實增益 ≥ 完整增益的 70%（≥ +9.5） | 增益存在每個輸入都會讀到的 slot，分支實際上是一個全域 adapter，不是可定址的記憶 | 局部性要從路由下手（重做暖身並加 load balance），會動到暖身 checkpoint，先問使用者 |
+| 只套其餘 99% 的事實增益 ≥ 70% | 事實存在專屬的 slot，hot slot 只帶來副作用 | 寫入時遮掉 hot slot，重跑一支事實流，比較同增益下的 NQ 與 dNLL |
+| 兩者都在 30%–70%，或兩者相加明顯不等於完整增益 | 兩類 slot 交互作用，無法歸因 | 明說無法判定 |
+| `background` 的最忙 1% slot 佔比接近 44% | 集中是 QA 文字特有的，暖身語料沒有涵蓋這種輸入 | 重做暖身時要混入 QA 格式的文字（協定變更，先問使用者） |
+| `background` 的最忙 1% slot 佔比也在 80% 以上 | 路由本來就崩潰，階段 2 的閘門量法與這裡不一致 | 先查清楚兩種量法的差異，階段 2 的「通過」要重新檢視 |
+| `w.top1%` 比未加權低 20 個百分點以上 | 熱門 slot 常被選到但權重小，未加權的集中度高估了問題 | 之後一律用加權的數字 |
 
 ---
 
@@ -791,7 +847,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 68 passed
+./run.sh -m pytest -q tests                                  # 應為 70 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
@@ -894,7 +950,7 @@ python -m venv .venv
 **狀態：佇列已清空，4090 閒置，沒有在跑的實驗。** 使用者要換一個 Claude 接手配對。
 
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（66 筆 stage3 run）。
-- **2026-12-02 下午新增（開發機，只做過 dry-run，68 passed）**：`diagnose_branch.py` 的 token roles 與 grid usage 兩段診斷，指令與判讀表在 §9.x；**尚未交給 4090 跑**。
+- **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）只做過 dry-run，**尚未交給 4090 跑**；結果、指令與判讀表都在 §9.x。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。

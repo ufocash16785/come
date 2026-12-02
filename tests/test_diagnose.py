@@ -50,8 +50,9 @@ def test_token_roles_cover_the_sequence_in_order():
         seq, n_prompt = encode_fact(tok, fact, fewshot)
         roles = diag.token_roles(tok, fact, fewshot)
         assert len(roles) == len(seq)
-        assert roles[n_prompt:] == [3] * (len(seq) - n_prompt)  # answer tokens
-        assert roles[n_prompt - 3 : n_prompt] == [1, 1, 1]  # "\nA:"
+        assert roles[n_prompt:] == [4] * (len(seq) - n_prompt)  # answer tokens
+        assert roles.count(1) == 2  # "Q:"
+        assert roles[n_prompt - 3 : n_prompt] == [3, 3, 3]  # "\nA:"
         text = "".join(chr(t) for t, r in zip(seq, roles) if r == 2)
         assert text == " who?"
         assert (0 in roles) == (fewshot is not None)
@@ -79,3 +80,32 @@ def test_changed_grid_reports_touched_rows_and_mass():
     assert c["rows"]["touched"] == 2 and c["cols"]["touched"] == 2
     assert abs(c["rows"]["top1pct_mass_share"] - 0.5) < 1e-9
     assert abs(c["cols"]["top1pct_mass_share"] - 5.0 / 8.0) < 1e-9
+
+
+def test_weighted_concentration_and_counts_grid():
+    ids = torch.tensor([[[0, 1, 2, 4]]])
+    w = torch.tensor([[[0.7, 0.1, 0.1, 0.1]]])
+    g = diag.grid_usage(ids, 4, weights=w)
+    assert abs(g["slots"]["top1pct_share"] - 0.25) < 1e-9
+    assert abs(g["slots_weighted"]["top1pct_share"] - 0.7) < 1e-6
+    counts = torch.zeros(16)
+    counts[0], counts[1], counts[5] = 3.0, 1.0, 4.0
+    c = diag.counts_grid(counts, 4)
+    assert c["rows"]["used"] == 2 and c["cols"]["used"] == 2 and c["slots"]["used"] == 3
+    assert abs(c["slots"]["top1pct_share"] - 0.5) < 1e-9
+
+
+def test_split_update_partitions_the_update():
+    init = {"0": {"banks.0.w_up.weight": torch.zeros(4, 2), "banks.0.w_down.weight": torch.zeros(4, 2),
+                  "banks.0.keys1": torch.zeros(2, 2), "__n_base__": torch.tensor(1)}}
+    final = {"0": {"banks.0.w_up.weight": torch.ones(4, 2), "banks.0.w_down.weight": torch.full((4, 2), 2.0),
+                   "banks.0.keys1": torch.ones(2, 2), "__n_base__": torch.tensor(1)}}
+    hot = {"0": torch.tensor([True, False, False, True])}
+    h, c = diag.split_update(init, final, hot)
+    assert h["0"]["banks.0.w_up.weight"][:, 0].tolist() == [1.0, 0.0, 0.0, 1.0]
+    assert c["0"]["banks.0.w_up.weight"][:, 0].tolist() == [0.0, 1.0, 1.0, 0.0]
+    assert c["0"]["banks.0.w_down.weight"][:, 0].tolist() == [0.0, 2.0, 2.0, 0.0]
+    # the two partial updates add up to the full one
+    total = h["0"]["banks.0.w_up.weight"] + c["0"]["banks.0.w_up.weight"]
+    assert torch.equal(total, final["0"]["banks.0.w_up.weight"])
+    assert torch.equal(h["0"]["banks.0.keys1"], final["0"]["banks.0.keys1"])

@@ -196,6 +196,7 @@ class DynamicCoEPEERLayer(nn.Module):
         self._last_indices: Optional[torch.Tensor] = None  # flattened global ids, final step
         self._step_indices: List[torch.Tensor] = []  # flattened global ids, every step
         self._last_bank_ids: List[torch.Tensor] = []  # per-step bank-id of each selected slot
+        self._step_weights: List[torch.Tensor] = []  # softmax weight of each selected slot, every step
 
     @property
     def gamma(self) -> torch.Tensor:
@@ -324,6 +325,7 @@ class DynamicCoEPEERLayer(nn.Module):
             running += bank.n_experts
         trace_ids = [(offsets + local_ids).detach()]
         trace_banks = [bank_ids.detach()]
+        trace_w = [weights.detach()]
 
         # Grown banks: additive retrieval, own top-k and own softmax. With
         # w_up = 0 the contribution below is exactly 0.
@@ -337,6 +339,7 @@ class DynamicCoEPEERLayer(nn.Module):
             peer_out = peer_out + ((w * act).unsqueeze(-1) * bank.w_up(idx)).sum(dim=(2, 3))
             trace_ids.append((idx + running).detach())
             trace_banks.append(torch.full_like(idx, g_idx))
+            trace_w.append(w.detach())
             running += bank.n_experts
         peer_out = peer_out / max(self.h, 1)
 
@@ -347,6 +350,7 @@ class DynamicCoEPEERLayer(nn.Module):
         self._last_indices = global_ids
         self._step_indices.append(global_ids)
         self._last_bank_ids.append(torch.cat(trace_banks, dim=-1))
+        self._step_weights.append(torch.cat(trace_w, dim=-1))
 
         return self.gamma[step_t] * peer_out
 
@@ -357,6 +361,7 @@ class DynamicCoEPEERLayer(nn.Module):
         round-trip), so the mount-time identity holds bit-for-bit."""
         self._step_indices = []
         self._last_bank_ids = []
+        self._step_weights = []
         acc = torch.zeros_like(x)
         for t in range(self.C):
             basis = x + acc if (self.cfg.inner_residual and t > 0) else x
