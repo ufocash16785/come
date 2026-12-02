@@ -113,6 +113,10 @@ class Config:
     # write each fact with 0, 2 or 5 shots in turn (needs write_fewshot=true); tests whether storage
     # that was written in one prompt style is readable in the others
     write_shots_mix: bool = False
+    # "all": every position of the written prompt sends gradient into the memory branch.
+    # "qa":  only the target question, its "\nA:" and the answer do; few-shot examples and
+    #        the "Q:" tag (identical in every prompt) are read through but not written through.
+    write_positions: str = "all"
     sparse_df_source: str = "background"
     tfidf_background_batches: int = 200
     eval_every_facts: int = 250
@@ -182,6 +186,7 @@ class Config:
         assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
         assert self.memory_adam_scope in {"all", "values"}
         assert self.sparse_df_source in {"background", "stream"}
+        assert self.write_positions in {"all", "qa"}
         assert not self.write_shots_mix or self.write_fewshot, "write_shots_mix requires write_fewshot=true"
         self.init_total_experts = sum(m * m for m in self.bank_grid_sides)
         cap = self.max_total_experts if self.allow_large_memory else min(

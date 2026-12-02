@@ -17,6 +17,42 @@ import torch
 import torch.nn as nn
 
 
+def spherical_kmeans(x: torch.Tensor, n_clusters: int, iters: int = 10, seed: int = 0) -> torch.Tensor:
+    """Unit-norm centroids [n_clusters, d] of the directions of x [N, d]
+    (cosine assignment). Deterministic. A cluster that loses all its members
+    keeps its previous centroid."""
+    unit = torch.nn.functional.normalize(x.float(), dim=-1)
+    gen = torch.Generator().manual_seed(seed)
+    n = unit.shape[0]
+    if n < n_clusters:
+        return unit[torch.randint(0, n, (n_clusters,), generator=gen)].clone()
+    cent = unit[torch.randperm(n, generator=gen)[:n_clusters]].clone()
+    for _ in range(iters):
+        assign = (unit @ cent.t()).argmax(dim=-1)
+        sums = torch.zeros_like(cent).index_add_(0, assign, unit)
+        filled = torch.bincount(assign, minlength=n_clusters) > 0
+        cent[filled] = torch.nn.functional.normalize(sums[filled], dim=-1)
+    return cent
+
+
+@torch.no_grad()
+def seed_base_keys_kmeans(layer, queries: torch.Tensor, seed: int = 0) -> None:
+    """Replace the chain-step-0 sub-keys of base bank 0 by spherical K-Means
+    centroids of `queries` [N, h, d_q] (normalised queries, any device): each
+    head and each half separately, every centroid rescaled to the mean norm
+    the table had, so scores stay in the same range. Unlike `_kmeans_seed`
+    below, assignment is by cosine: with inner-product assignment a long
+    centroid attracts ever more points, which is the concentration this is
+    meant to remove."""
+    bank = layer.banks[0]
+    q1, q2 = queries.float().cpu().chunk(2, dim=-1)
+    for p, half in ((bank.keys1, q1), (bank.keys2, q2)):
+        scale = p.norm(dim=-1).mean()
+        for h in range(half.shape[1]):
+            cent = spherical_kmeans(half[:, h], p.shape[2], seed=seed + h)
+            p[0, h].copy_(cent.to(p) * scale)  # centroids are fitted on the CPU
+
+
 @torch.no_grad()
 def init_output_weights(new_bank: nn.Module, v_init: str) -> None:
     """§2.3 step 2: zero (or near-zero) `w_up` so a freshly-mounted Bank

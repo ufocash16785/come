@@ -43,7 +43,7 @@ scripts/
   compare_stage3.py           階段 3 彙總表與排序門檻
   diagnose_sparse.py          sparse memory 學不進去的診斷：步長探測、寫入與讀取的 slot 重疊
   overfit_probe.py            單批過擬合探測：方法存不存得下一批事實、評測提示讀不讀得到
-tests/                        74 個單元測試
+tests/                        76 個單元測試
 ```
 
 ## 使用方式

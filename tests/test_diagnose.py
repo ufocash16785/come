@@ -153,3 +153,57 @@ def test_spherical_kmeans_finds_separated_directions_and_is_deterministic():
     assert sorted((c @ axes.t()).argmax(dim=-1).tolist()) == [0, 1, 2]
     assert torch.equal(c, diag.spherical_kmeans(x, 3))
     assert diag.spherical_kmeans(x[:2], 5).shape == (5, 3)  # fewer points than clusters
+
+
+def test_write_position_mask_blocks_gradient_but_not_the_forward_value():
+    from backbone import load_backbone
+    from config import Config
+    from continual import fact_loss, make_fact_batch, role_batch, write_position_mask
+    from parallel_mount import mount_memory
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, mount_layer_indices=[1, 2]).validate()
+    model, tok, device = load_backbone(cfg, dry_run=True)
+    mounted = mount_memory(model, cfg)
+    for w in mounted.values():
+        w.memory.eval()
+        torch.nn.init.normal_(w.memory.banks[0].w_up.weight, std=0.1)
+    facts = [{"question": "who wrote it", "answers": ["me"]}, {"question": "where", "answers": ["here now"]}]
+    shots = [{"question": "a", "answers": ["b"]}]
+    batch = make_fact_batch(tok, facts, device, shots)
+    roles = role_batch(tok, facts, shots)
+    assert roles.shape == batch["input_ids"].shape
+    mask = write_position_mask(roles)
+    assert mask.shape == (*roles.shape, 1) and mask.any() and not mask.all()
+    assert not mask[roles == 0].any() and mask[roles == 4].all()  # shots never, answers always
+
+    def grads(m):
+        for w in mounted.values():
+            w.grad_mask = m
+            w.memory.zero_grad()
+        loss = fact_loss(model, batch)
+        loss.backward()
+        return loss.item(), [w.memory.banks[0].w_up.weight.grad.clone() for w in mounted.values()]
+
+    loss_all, g_all = grads(None)
+    loss_qa, g_qa = grads(mask.to(device))
+    loss_none, g_none = grads(torch.zeros_like(mask).to(device))
+    assert loss_all == loss_qa == loss_none  # the mask never changes the forward pass
+    assert all(float(g.abs().sum()) == 0.0 for g in g_none)
+    assert all(float(g.abs().sum()) > 0.0 for g in g_qa)
+    assert any(not torch.equal(a, b) for a, b in zip(g_all, g_qa))
+
+
+def test_seed_base_keys_kmeans_keeps_the_scale_and_shape():
+    from bank_initializer import seed_base_keys_kmeans
+    from config import Config
+    from dynamic_bank_pool import DynamicCoEPEERLayer
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, d_model=24).validate()
+    layer = DynamicCoEPEERLayer(cfg)
+    bank = layer.banks[0]
+    before = bank.keys1.detach().clone()
+    scale = float(before.norm(dim=-1).mean())
+    q = torch.randn(400, cfg.n_retrieval_heads, cfg.query_dim)
+    seed_base_keys_kmeans(layer, q, seed=0)
+    assert bank.keys1.shape == before.shape and not torch.equal(bank.keys1, before)
+    assert torch.allclose(bank.keys1[0].norm(dim=-1), torch.full_like(bank.keys1[0].norm(dim=-1), scale), atol=1e-4)

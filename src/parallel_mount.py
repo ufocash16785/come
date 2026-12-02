@@ -29,12 +29,18 @@ class ParallelMemoryFFN(nn.Module):
         self.orig_ffn = orig_ffn
         self.memory = memory
         self.memory_enabled = True
+        # [B, T, 1] bool or None. Where False, the branch output is detached: the
+        # forward value is unchanged, but a write sends no gradient through that
+        # position (cfg.write_positions). Set per batch by the caller, then cleared.
+        self.grad_mask = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.orig_ffn(x)
         if not self.memory_enabled:
             return out
         delta = self.memory.forward_delta(x.to(torch.float32))
+        if self.grad_mask is not None:
+            delta = torch.where(self.grad_mask, delta, delta.detach())
         return out + delta.to(out.dtype)
 
 

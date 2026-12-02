@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 74 個通過；換機接手請先讀 §13.4） |
+| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 76 個通過；換機接手請先讀 §13.4） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -733,7 +733,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 - **grid usage**：256 列／256 行各自的有效使用數（`exp(熵)`）、最忙 1%（3 列）的佔比、一次 top-k 橫跨幾個不同的列與行、被改動 slot 在列／行上的分佈。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 74 passed
+./run.sh -m pytest -q tests                                                     # 應為 76 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<M1：..._lr3e-3_s8_values_fsmix>_final.pt
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<C2：..._lr3e-3_s8_values_ci>_final.pt
 ```
@@ -796,7 +796,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 - **hot / cold**：hot = 5-shot／NQ 上最忙的 1% slot。把更新（最終 − 暖身）只套在 hot slot、或只套在其餘 slot，各量一次事實 F1 與 NQ F1（300 題子集，雜訊約 ±2），和既有的 alpha=0、alpha=1 比。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 74 passed
+./run.sh -m pytest -q tests                                                     # 應為 76 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
 ```
 
@@ -851,7 +851,7 @@ hot = 5-shot／NQ 上最忙的 656 個 slot（全部被改動過，只佔 `|Δw_
 注意：5-shot 上下文的前段位置幾乎都是範例（shots），裸上下文的前段位置就是題目本身；背景片段是從文件中間切出來的，位置 0 沒有前文，但不是文件開頭。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 74 passed
+./run.sh -m pytest -q tests                                                     # 應為 76 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
 ```
 
@@ -908,7 +908,7 @@ hot = 5-shot／NQ 上最忙的 656 個 slot（全部被改動過，只佔 `|Δw_
 - **介入**（只看路由、不訓練，結束後還原）：(a) 用 QA 格式的文字重估 query BatchNorm 的 running mean／var。取樣自**沒被寫入**的 probe 與 NQ 題目（裸與 5-shot 兩種上下文），不用那 1000 筆寫入事實；(b) 把每個子鍵縮放成同樣長度（取原本的平均長度，讓 softmax 的溫度大致不變），等於把內積計分改成夾角計分；(c) 兩者一起。每種情況在 background 片段、裸／事實、5-shot／事實上重算 slot 集中度。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 74 passed
+./run.sh -m pytest -q tests                                                     # 應為 76 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
 ```
 
@@ -981,7 +981,7 @@ query 的長度在前段也偏大（位置 0–3 約 24–27，64+ 約 17–18�
 - 新來源 `5shot/facts q+a`：只看 5-shot 提示裡題目、`\nA:`、答案這幾個位置，也就是「限制寫入位置」時會寫入的地方。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 74 passed
+./run.sh -m pytest -q tests                                                     # 應為 76 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
 ```
 
@@ -1031,6 +1031,51 @@ query 的長度在前段也偏大（位置 0–3 約 24–27，64+ 約 17–18�
 - 需要新寫的程式：產生 K-Means 分支 checkpoint 的腳本、`continual_update.py` 的位置限制選項、對應的測試。預估 4090 上寫入一支約 10 分鐘。
 - 注意：分支零初始化後，寫入前的基準就是原模型本身，和既有那些以暖身分支為起點的 run 不是同一個起點，比較時要用各自的寫入前數字算增益。
 
+**寫入實驗：K-Means 分支 + 限制寫入位置（2026-12-02，使用者同意；只做過 dry-run，待 4090 實跑）**
+
+這是用 `--override` 與一顆新 checkpoint 做的實驗，**還不是協定變更**；結果好才需要升 spec、改寫階段 2。暖身 checkpoint 只被讀取，不會被覆寫。
+
+新增的程式：
+
+- `scripts/make_kmeans_branch.py`：讀暖身 checkpoint，**保留它的 query 投影與 query BatchNorm**，把子鍵換成 query 的球面 K-Means 中心，`w_up` 歸零、`w_down` 重新初始化，存成 `checkpoints/<run_id>_kmeans.pt`。腳本會檢查分支輸出為零（logits 與沒有分支的模型最大差必須是 0）。先前對使用者說「不做暖身」不精確：值（`w_up`／`w_down`）確實不用暖身的，但 query 投影與正規化仍沿用暖身學到的，因為第五輪量到的集中度就是在這組 query 上量的。
+- K-Means 的擬合文字：`background_train` 的前 16 批，加上 QA 格式的文字（裸與 5-shot）。QA 文字預設用**要寫入的那 1000 筆事實**（`--fit-qa facts`）：這樣不會碰到任何評測集，但等於在事實流開始前就看過整條流的輸入，線上版本應該改成每批用 `add_bank` 式的播種。`--fit-qa heldout` 改用 NQ 與 probe 的題目（第五輪診斷的做法），但那兩個集合是遺忘指標，不建議用在正式比較。
+- `cfg.write_positions`（預設 `all`）：設成 `qa` 時，寫入的梯度只經過目標題目、`\nA:`、答案這些位置的分支輸出；few-shot 範例與 `Q:` 的位置照常前向，但不回傳梯度（`ParallelMemoryFFN.grad_mask`，前向值不變，有單元測試）。
+- `spherical_kmeans`、token 角色的函式搬進 `src/`（`bank_initializer.py`、`continual.py`），診斷腳本改為匯入。
+
+```
+./run.sh -m pytest -q tests                                                     # 應為 76 passed
+./run.sh scripts/make_kmeans_branch.py                                          # 存 checkpoints/qwen05b_base_kmeans.pt；必須印出 max |logit difference| ... 0.0
+# K1：K-Means 分支 + 只在題目與答案位置寫入
+./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
+    --override update_lr_memory_adam=3.0e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
+    --override write_fewshot=true --override write_shots_mix=true --override write_positions=qa --tag km_qa --save-branch
+# K2：K-Means 分支 + 所有位置都寫入（對照，分開「位址分散」與「限制位置」兩個因素）
+./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
+    --override update_lr_memory_adam=3.0e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
+    --override write_fewshot=true --override write_shots_mix=true --tag km_all --save-branch
+# 兩支各跑一次診斷，起點要指定為 K-Means 分支
+./run.sh scripts/diagnose_branch.py --init-checkpoint checkpoints/qwen05b_base_kmeans.pt --final checkpoints/qwen05b_base_memory_adam_km_qa_final.pt
+./run.sh scripts/diagnose_branch.py --init-checkpoint checkpoints/qwen05b_base_kmeans.pt --final checkpoints/qwen05b_base_memory_adam_km_all_final.pt
+```
+
+上面的 override 是照 M1 的 run_id（`lr3e-3_s8_values_fsmix`）反推的，整理者沒有看過 M1 當時的完整指令；4090 端若發現與 M1 的設定有出入，以 M1 的實際設定為準並回報差異。
+
+**先檢查（任一項不成立就停，數字不能用）**
+
+1. `make_kmeans_branch.py` 印出的 logit 最大差是 0.0。
+2. K1、K2 的「before」那一行等於原模型的基準：new F1 24.94、NQ 11.05、probe 28.13、GSM8K NLL 0.7334（分支輸出為零，寫入前就是原模型）。
+
+**判讀（事先訂定）**。對照組：M1（暖身分支、所有位置）增益 +12.65 [+10.34,+15.11]、NQ −8.3%、dNLL +0.109；R2 +9.67、NQ −2.1%、dNLL +0.047；full FT 3e-7（B1）+11.04、NQ −5.5%、dNLL +0.012。注意起點不同：K1／K2 的寫入前是原模型，M1 的寫入前是暖身分支，增益一律用各自的寫入前數字算。
+
+| 觀察（K1） | 結論 | 下一步 |
+|---|---|---|
+| 增益的 CI 下界 > 0 且增益 ≥ +5，dNLL ≤ +0.02，NQ 的配對 CI 跨 0，診斷裡 NQ 的選取落在被改動 slot 的比例 ≤ 50% | 第一次看到可定址的寫入 | 掃 lr 與步數，找與 full FT 同增益的點再比 NQ 與 dNLL；準備升 spec |
+| 增益 ≥ +5，但 dNLL > +0.05 或 NQ 落在被改動 slot 的比例 ≥ 90% | 位址分散了，寫入仍不局部 | 看 hot／cold 拆分：增益若仍集中在少數 slot，負面結論成立 |
+| 增益 < +3 或 CI 跨 0 | 這個步長下存不進去（分散後每個 slot 被寫到的次數少很多） | 只加大 lr 再跑一支（1.0e-2），仍存不進去才下結論 |
+| 介於其間 | 無法判定 | 照實說 |
+| K1 的 dNLL 與 NQ 明顯好於 K2，增益相近 | 限制寫入位置有獨立的貢獻 | 之後的寫入一律限制位置 |
+| K1 與 K2 沒有差別 | 位置限制在 K-Means 分支上沒有額外作用 | 記下來 |
+
 ---
 
 ## 10. 程式碼地圖與操作
@@ -1067,7 +1112,7 @@ query 的長度在前段也偏大（位置 0–3 約 24–27，64+ 約 17–18�
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 74 passed
+./run.sh -m pytest -q tests                                  # 應為 76 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
@@ -1170,7 +1215,7 @@ python -m venv .venv
 **狀態：佇列已清空，4090 閒置，沒有在跑的實驗。** 使用者要換一個 Claude 接手配對。
 
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（**56 筆 stage3 run**；該檔共 66 列 = 1 筆 stage1 + 1 筆 stage2 + 56 筆 stage3 + 8 筆 overfit_probe，先前誤記為 66 筆 stage3）。
-- **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。第三輪（位置分桶）也已回報：集中同時來自「序列前段」與「問答內容」兩種效應。第四輪（query／子鍵幾何與路由介入）也已回報：子鍵長度不是原因；序列前段的 query 彼此幾乎相同（位置 0 完全相同）；重估 BatchNorm 只修掉一部分；暖身後的路由在背景語料上就有六成權重落在 1% 的 slot。四輪的總結在 §9.x 末。第五輪（K-Means 播種當成不訓練的路由介入）也已回報：在會寫入的位置上，最忙 1% slot 的加權佔比從 91% 降到 39%，背景語料從 62% 降到 12%。照表下一步是「零初始化分支 + K-Means 子鍵 + 限制寫入位置」的實際寫入實驗，**會改階段 2，等使用者決定；暖身 checkpoint 不可自行動**。4090 端的工作目錄裡有一行未提交的就地修改（`diagnose_branch.py`），拉新版前要先還原。
+- **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。第三輪（位置分桶）也已回報：集中同時來自「序列前段」與「問答內容」兩種效應。第四輪（query／子鍵幾何與路由介入）也已回報：子鍵長度不是原因；序列前段的 query 彼此幾乎相同（位置 0 完全相同）；重估 BatchNorm 只修掉一部分；暖身後的路由在背景語料上就有六成權重落在 1% 的 slot。四輪的總結在 §9.x 末。第五輪（K-Means 播種當成不訓練的路由介入）也已回報：在會寫入的位置上，最忙 1% slot 的加權佔比從 91% 降到 39%，背景語料從 62% 降到 12%。使用者同意做「K-Means 分支 + 限制寫入位置」的實際寫入實驗（K1、K2 兩支，指令、前置檢查與判讀表在 §9.x 末；程式只做過 dry-run，**尚未交給 4090 跑**）。這是 override 層級的實驗，不覆寫暖身 checkpoint；結果好才升 spec。4090 端的工作目錄裡有一行未提交的就地修改（`diagnose_branch.py`），拉新版前要先還原。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。

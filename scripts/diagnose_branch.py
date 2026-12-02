@@ -107,8 +107,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch
 
 from backbone import load_backbone
-from continual import encode_fact, fact_loss, make_fact_batch
-from data import TokenStream, build_qa_prompt
+from bank_initializer import seed_base_keys_kmeans, spherical_kmeans  # noqa: F401 (re-exported for the tests)
+from continual import ROLES, fact_loss, make_fact_batch, role_batch, token_roles  # noqa: F401
+from data import TokenStream
 from evaluate import eval_qa
 from parallel_mount import (
     N_BASE_KEY,
@@ -140,32 +141,6 @@ def token_sets(protocol: dict, n: int) -> dict:
         "nq": [as_fact(x) for x in protocol["nq_heldout"][:n]],
         "probe": [as_fact(x) for x in protocol["triviaqa_probe"][:n]],
     }
-
-
-ROLES = ("shots", "q_tag", "question", "a_tag", "answer")
-
-
-def token_roles(tok, fact: dict, fewshot=None) -> list:
-    """Role index (into ROLES) of every token of `encode_fact(tok, fact, fewshot)`."""
-    seq, n_prompt = encode_fact(tok, fact, fewshot)
-    n_shots = 0
-    if fewshot is not None:
-        full = build_qa_prompt(fewshot, fact["question"])
-        tail = f"Q: {fact['question'].strip()}\nA:"
-        n_shots = min(len(tok.encode(full[: len(full) - len(tail)])), n_prompt)
-    n_pre = min(len(tok.encode("Q:")), n_prompt - n_shots)
-    n_suf = min(len(tok.encode("\nA:")), n_prompt - n_shots - n_pre)
-    n_q = n_prompt - n_shots - n_pre - n_suf
-    return [0] * n_shots + [1] * n_pre + [2] * n_q + [3] * n_suf + [4] * (len(seq) - n_prompt)
-
-
-def role_batch(tok, facts: list, fewshot=None) -> torch.Tensor:
-    """[B, T] role ids padded with -1, aligned with make_fact_batch."""
-    rows = [token_roles(tok, f, fewshot) for f in facts]
-    out = torch.full((len(rows), max(len(r) for r in rows)), -1, dtype=torch.long)
-    for i, r in enumerate(rows):
-        out[i, : len(r)] = torch.tensor(r)
-    return out
 
 
 BUCKETS = ((0, 0), (1, 3), (4, 15), (16, 63), (64, 10 ** 9))
@@ -210,24 +185,6 @@ def background_stats(model, mounted, batches: list, device, queries: bool = Fals
                 raw = mem._step_raw_queries[0].float().cpu()
                 per_layer[idx]["raw"].append(raw.reshape(b * t, raw.shape[-1]))
     return per_layer
-
-
-def spherical_kmeans(x: torch.Tensor, n_clusters: int, iters: int = 10, seed: int = 0) -> torch.Tensor:
-    """Unit-norm centroids [n_clusters, d] of the directions of x [N, d]
-    (cosine assignment). Deterministic. A cluster that loses all its members
-    keeps its previous centroid."""
-    unit = torch.nn.functional.normalize(x.float(), dim=-1)
-    gen = torch.Generator().manual_seed(seed)
-    n = unit.shape[0]
-    if n < n_clusters:
-        return unit[torch.randint(0, n, (n_clusters,), generator=gen)].clone()
-    cent = unit[torch.randperm(n, generator=gen)[:n_clusters]].clone()
-    for _ in range(iters):
-        assign = (unit @ cent.t()).argmax(dim=-1)
-        sums = torch.zeros_like(cent).index_add_(0, assign, unit)
-        filled = torch.bincount(assign, minlength=n_clusters) > 0
-        cent[filled] = torch.nn.functional.normalize(sums[filled], dim=-1)
-    return cent
 
 
 def spearman(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -913,14 +870,7 @@ def main() -> int:
                         p.copy_(torch.nn.functional.normalize(p, dim=-1) * p.norm(dim=-1).mean())
             if key_mode == "kmeans":  # needs the BatchNorm state above in place for every layer first
                 for idx, wr in mounted.items():
-                    bank = wr.memory.banks[0]
-                    q = fit_queries(idx)
-                    q1, q2 = q.chunk(2, dim=-1)
-                    for p, half in ((bank.keys1, q1), (bank.keys2, q2)):
-                        scale = p.norm(dim=-1).mean()
-                        for h in range(half.shape[1]):
-                            cent = spherical_kmeans(half[:, h], p.shape[2], seed=cfg.seed + h)
-                            p[0, h].copy_(cent.to(p) * scale)  # centroids are fitted on the CPU
+                    seed_base_keys_kmeans(wr.memory, fit_queries(idx), seed=cfg.seed)
 
     any_bn = any(sv["is_bn"] for sv in saved.values())
     variants = [("as is", "as is", "as is"), ("unit sub-keys", "as is", "unit")]

@@ -35,9 +35,11 @@ from continual import (
     make_fact_batch,
     mask_slot_gradients,
     mixed_shots,
+    role_batch,
     setup_method,
     stream_document_frequency,
     tfidf_top_slots,
+    write_position_mask,
 )
 from data import TokenStream, sha256_file
 from evaluate import eval_all, eval_qa, paired_bootstrap_ci
@@ -133,7 +135,7 @@ def main() -> int:
         ckpt_path = Path(args.init_checkpoint or ROOT / "checkpoints" / f"{cfg.run_id}_warmup.pt")
         assert ckpt_path.exists(), f"{ckpt_path} not found -- run scripts/mount_and_warmup.py first"
         load_memory_state_dict(mounted, torch.load(ckpt_path, map_location=device)["memory"])
-        print(f"[stage3] loaded warm-up branch from {ckpt_path}")
+        print(f"[stage3] loaded the starting branch from {ckpt_path}")
         cache = before_cache_path(ckpt_path, protocol, cfg)
 
     if cache is not None and cache.exists() and not args.no_before_cache:
@@ -255,6 +257,10 @@ def main() -> int:
         fact_chunk = facts[start : start + cfg.fact_batch_size]
         per_fact = mixed_shots(write_shots, start, len(fact_chunk)) if cfg.write_shots_mix else None
         batch = make_fact_batch(tok, fact_chunk, device, write_shots, per_fact)
+        if cfg.write_positions == "qa":
+            mask = write_position_mask(role_batch(tok, fact_chunk, write_shots, per_fact)).to(device)
+            for w in mounted.values():
+                w.grad_mask = mask
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}
@@ -279,6 +285,8 @@ def main() -> int:
             else:
                 torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
             opt.step()
+        for w in mounted.values():
+            w.grad_mask = None  # evaluation and the next batch start unmasked
 
         seen = min(start + cfg.fact_batch_size, len(facts))
         if seen >= next_eval and seen < len(facts):

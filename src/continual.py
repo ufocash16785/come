@@ -54,6 +54,50 @@ def encode_fact(tok: TokenizerAdapter, fact: dict, fewshot: Optional[List[dict]]
     return prompt + answer, len(prompt)
 
 
+ROLES = ("shots", "q_tag", "question", "a_tag", "answer")
+# positions a position-restricted write (cfg.write_positions="qa") lets gradient through
+WRITE_ROLE_IDS = (ROLES.index("question"), ROLES.index("a_tag"), ROLES.index("answer"))
+
+
+def token_roles(tok: TokenizerAdapter, fact: dict, fewshot: Optional[List[dict]] = None) -> List[int]:
+    """Role index (into ROLES) of every token of `encode_fact(tok, fact, fewshot)`:
+    `shots` = header and few-shot examples, `q_tag` = the "Q:" of the target
+    question, `a_tag` = the "\nA:" after it. Boundaries come from token counts
+    of the prompt pieces and can be off by one token where the tokenizer
+    merges across a boundary."""
+    seq, n_prompt = encode_fact(tok, fact, fewshot)
+    n_shots = 0
+    if fewshot is not None:
+        full = build_qa_prompt(fewshot, fact["question"])
+        tail = f"Q: {fact['question'].strip()}\nA:"
+        n_shots = min(len(tok.encode(full[: len(full) - len(tail)])), n_prompt)
+    n_pre = min(len(tok.encode("Q:")), n_prompt - n_shots)
+    n_suf = min(len(tok.encode("\nA:")), n_prompt - n_shots - n_pre)
+    n_q = n_prompt - n_shots - n_pre - n_suf
+    return [0] * n_shots + [1] * n_pre + [2] * n_q + [3] * n_suf + [4] * (len(seq) - n_prompt)
+
+
+def role_batch(
+    tok: TokenizerAdapter, facts: List[dict], fewshot: Optional[List[dict]] = None,
+    shots_per_fact: Optional[List[List[dict]]] = None,
+) -> torch.Tensor:
+    """[B, T] role ids padded with -1, aligned with make_fact_batch (same arguments)."""
+    if shots_per_fact is not None:
+        rows = [token_roles(tok, f, s) for f, s in zip(facts, shots_per_fact)]
+    else:
+        rows = [token_roles(tok, f, fewshot) for f in facts]
+    out = torch.full((len(rows), max(len(r) for r in rows)), -1, dtype=torch.long)
+    for i, r in enumerate(rows):
+        out[i, : len(r)] = torch.tensor(r)
+    return out
+
+
+def write_position_mask(roles: torch.Tensor) -> torch.Tensor:
+    """[B, T, 1] bool: positions whose branch output may carry gradient in a
+    position-restricted write (question, "\nA:", answer)."""
+    return torch.isin(roles, torch.tensor(WRITE_ROLE_IDS)).unsqueeze(-1)
+
+
 def mixed_shots(fewshot: List[dict], first_index: int, n: int, counts=(0, 2, 5)) -> List[List[dict]]:
     """Per-fact shot lists for cfg.write_shots_mix: the fact at global stream
     index i is written with the first counts[i % len(counts)] shots (0 = no
