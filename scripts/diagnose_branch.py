@@ -80,6 +80,15 @@ behaviour goes through the branch output. Four questions:
                    rescale every sub-key to the same norm; both. Each reports
                    the slot concentration again on background chunks and on
                    the written facts. Chain step 0 and base bank 0 only.
+                   Further variants: BatchNorm statistics from a mix of
+                   background and QA text; sub-keys replaced by spherical
+                   K-Means centroids of the queries (each head and each half
+                   separately, all centroids at the same norm), fitted on
+                   background chunks and unwritten QA questions that are not
+                   among the texts the concentration is then measured on.
+                   `5shot/facts q+a` restricts 5shot/facts to the question,
+                   "\nA:" and answer positions -- where a position-restricted
+                   write would happen.
 
 Role boundaries come from token counts of the prompt pieces and can be off by
 one token where the tokenizer merges across a boundary.
@@ -185,7 +194,7 @@ def bucket_shares(ids: torch.Tensor, w: torch.Tensor, pos: torch.Tensor, masks: 
 def background_stats(model, mounted, batches: list, device, queries: bool = False) -> dict:
     """Routing of background LM chunks ([B, T] token ids, no padding), in the
     same layout as forward_stats (ids / w per chain step, pos per token)."""
-    per_layer = {i: {"ids": [], "w": [], "pos": [], "q": []} for i in mounted}
+    per_layer = {i: {"ids": [], "w": [], "pos": [], "q": [], "raw": []} for i in mounted}
     for batch in batches:
         model(input_ids=batch.to(device))
         b, t = batch.shape
@@ -198,7 +207,27 @@ def background_stats(model, mounted, batches: list, device, queries: bool = Fals
             if queries:
                 q = mem._step_queries[0].float().cpu()
                 per_layer[idx]["q"].append(q.reshape(b * t, *q.shape[2:]))
+                raw = mem._step_raw_queries[0].float().cpu()
+                per_layer[idx]["raw"].append(raw.reshape(b * t, raw.shape[-1]))
     return per_layer
+
+
+def spherical_kmeans(x: torch.Tensor, n_clusters: int, iters: int = 10, seed: int = 0) -> torch.Tensor:
+    """Unit-norm centroids [n_clusters, d] of the directions of x [N, d]
+    (cosine assignment). Deterministic. A cluster that loses all its members
+    keeps its previous centroid."""
+    unit = torch.nn.functional.normalize(x.float(), dim=-1)
+    gen = torch.Generator().manual_seed(seed)
+    n = unit.shape[0]
+    if n < n_clusters:
+        return unit[torch.randint(0, n, (n_clusters,), generator=gen)].clone()
+    cent = unit[torch.randperm(n, generator=gen)[:n_clusters]].clone()
+    for _ in range(iters):
+        assign = (unit @ cent.t()).argmax(dim=-1)
+        sums = torch.zeros_like(cent).index_add_(0, assign, unit)
+        filled = torch.bincount(assign, minlength=n_clusters) > 0
+        cent[filled] = torch.nn.functional.normalize(sums[filled], dim=-1)
+    return cent
 
 
 def spearman(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -845,7 +874,28 @@ def main() -> int:
             "new_mean": raw.mean(0), "new_var": raw.var(0, unbiased=False), "is_bn": is_bn, "calib_tokens": raw.shape[0],
         }
 
-    def apply(recal: bool, unit: bool) -> None:
+    # texts the K-Means keys and the mixed BatchNorm statistics are fitted on: background chunks
+    # after the ones measured above, plus the unwritten calibration questions
+    more = TokenStream(protocol["background_val"], tok, cfg.seq_len, cfg.micro_batch_size, cycle=False).take(2 * args.bg_batches)
+    fit_bg = more[args.bg_batches :]
+    if not fit_bg:
+        print("[diagnose] background_val has no chunks beyond the measured ones: fitting on QA text only")
+    for idx in mounted:
+        if fit_bg:
+            bg_raw = torch.cat(background_stats(model, mounted, fit_bg, device, queries=True)[idx]["raw"]).double()
+            mix = torch.cat([bg_raw, torch.cat([torch.cat(calib_raw[c][idx]["raw"]) for c in contexts]).double()])
+        else:
+            mix = torch.cat([torch.cat(calib_raw[c][idx]["raw"]) for c in contexts]).double()
+        saved[idx]["mix_mean"], saved[idx]["mix_var"], saved[idx]["mix_tokens"] = mix.mean(0), mix.var(0, unbiased=False), mix.shape[0]
+
+    def fit_queries(idx) -> torch.Tensor:
+        """Normalised queries [N, h, d_q] of the fitting texts under the BatchNorm state now in place."""
+        parts = [torch.cat(forward_stats(model, mounted, tok, device, calib, fewshot=sh, queries=True)[idx]["q"]) for sh in contexts.values()]
+        if fit_bg:
+            parts.append(torch.cat(background_stats(model, mounted, fit_bg, device, queries=True)[idx]["q"]))
+        return torch.cat(parts)
+
+    def apply(bn_mode: str, key_mode: str) -> None:
         with torch.no_grad():
             for idx, wr in mounted.items():
                 mem, sv = wr.memory, saved[idx]
@@ -854,47 +904,68 @@ def main() -> int:
                 bank.keys2.copy_(sv["keys2"])
                 if sv["is_bn"]:
                     bn = mem.query_norms[0].norm
-                    bn.running_mean.copy_(sv["new_mean"].to(bn.running_mean) if recal else sv["mean"])
-                    bn.running_var.copy_(sv["new_var"].to(bn.running_var) if recal else sv["var"])
-                if unit:  # same norm for every sub-key; the mean norm keeps the softmax temperature comparable
+                    mean = {"as is": sv["mean"], "qa": sv["new_mean"], "mix": sv["mix_mean"]}[bn_mode]
+                    var = {"as is": sv["var"], "qa": sv["new_var"], "mix": sv["mix_var"]}[bn_mode]
+                    bn.running_mean.copy_(mean.to(bn.running_mean))
+                    bn.running_var.copy_(var.to(bn.running_var))
+                if key_mode == "unit":  # same norm for every sub-key; the mean norm keeps the softmax temperature comparable
                     for p in (bank.keys1, bank.keys2):
                         p.copy_(torch.nn.functional.normalize(p, dim=-1) * p.norm(dim=-1).mean())
+            if key_mode == "kmeans":  # needs the BatchNorm state above in place for every layer first
+                for idx, wr in mounted.items():
+                    bank = wr.memory.banks[0]
+                    q = fit_queries(idx)
+                    q1, q2 = q.chunk(2, dim=-1)
+                    for p, half in ((bank.keys1, q1), (bank.keys2, q2)):
+                        scale = p.norm(dim=-1).mean()
+                        for h in range(half.shape[1]):
+                            cent = spherical_kmeans(half[:, h], p.shape[2], seed=cfg.seed + h)
+                            p[0, h].copy_((cent * scale).to(p))
 
     any_bn = any(sv["is_bn"] for sv in saved.values())
-    variants = [("as is", False, False), ("unit sub-keys", False, True)]
+    variants = [("as is", "as is", "as is"), ("unit sub-keys", "as is", "unit")]
     if any_bn:
-        variants += [("BN re-estimated on QA", True, False), ("both", True, True)]
+        variants += [("BN re-estimated on QA", "qa", "as is"), ("both", "qa", "unit"), ("BN re-estimated on mix", "mix", "as is")]
     else:
         print("[diagnose] query norm is not BatchNorm: the re-estimation variants are skipped")
+    variants.append(("K-Means sub-keys", "as is", "kmeans"))
+    if any_bn:
+        variants.append(("K-Means + BN mix", "mix", "kmeans"))
     interventions = []
     first = next(iter(mounted))
     print(
-        f"\n[diagnose] routing interventions (layer {first}; BatchNorm statistics from {saved[first]['calib_tokens']} probe + NQ tokens)"
+        f"\n[diagnose] routing interventions (layer {first}; BatchNorm 'QA' statistics from {saved[first]['calib_tokens']} probe + NQ tokens,"
+        f" 'mix' from {saved[first]['mix_tokens']} tokens; K-Means fitted on the same mix)"
     )
-    print("    variant                 source        slots eff share   top1%   w.top1%   rows eff   cols eff")
+    print("    variant                 source            slots eff share   top1%   w.top1%   rows eff   cols eff")
     side = cfg.bank_grid_sides[0]
+    write_roles = torch.tensor([ROLES.index(r) for r in ("question", "a_tag", "answer")])
     try:
-        for name, recal, unit in variants:
-            apply(recal, unit)
-            src = base_src if not (recal or unit) else routing_sources(False)
+        for name, bn_mode, key_mode in variants:
+            apply(bn_mode, key_mode)
+            src = base_src if (bn_mode, key_mode) == ("as is", "as is") else routing_sources(False)
+            measured = {}
             for sname, st in src.items():
                 e = st[first]
-                g = grid_usage(
-                    torch.cat([step for chunk in e["ids"] for step in chunk]), side, 0,
-                    torch.cat([step for chunk in e["w"] for step in chunk]),
-                )
+                measured[sname] = (torch.cat([chunk[0] for chunk in e["ids"]]), torch.cat([chunk[0] for chunk in e["w"]]))
+            e = src["5shot/facts"][first]
+            keep = torch.isin(torch.cat(e["roles"]), write_roles)
+            measured["5shot/facts q+a"] = (measured["5shot/facts"][0][keep], measured["5shot/facts"][1][keep])
+            for sname, (ids_m, w_m) in measured.items():
+                g = grid_usage(ids_m, side, 0, w_m)
                 interventions.append({
-                    "variant": name, "source": sname, "slots_effective_share": g["slots"]["effective"] / g["slots"]["n"],
+                    "variant": name, "source": sname, "tokens": int(ids_m.shape[0]),
+                    "slots_effective_share": g["slots"]["effective"] / g["slots"]["n"],
                     "top1pct": g["slots"]["top1pct_share"], "top1pct_weighted": g["slots_weighted"]["top1pct_share"],
                     "rows_effective": g["rows"]["effective"], "cols_effective": g["cols"]["effective"],
                 })
                 r = interventions[-1]
                 print(
-                    f"    {name:22s}  {sname:12s}  {r['slots_effective_share']:8.2%}        {r['top1pct']:6.1%}  {r['top1pct_weighted']:6.1%}"
+                    f"    {name:22s}  {sname:16s}  {r['slots_effective_share']:8.2%}        {r['top1pct']:6.1%}  {r['top1pct_weighted']:6.1%}"
                     f"    {r['rows_effective']:6.1f}     {r['cols_effective']:6.1f}"
                 )
     finally:
-        apply(False, False)
+        apply("as is", "as is")
     report["interventions"] = interventions
 
     # ---- section 5: prompt transfer ----

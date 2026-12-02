@@ -141,3 +141,15 @@ def test_key_geometry_rank_and_norms():
     assert abs(g["effective_rank"] - 4.0) < 1e-6 and abs(g["norm_max"] - 1.0) < 1e-9
     same = torch.ones(1, 4, 4)  # rank 1
     assert abs(diag.key_geometry(same)["effective_rank"] - 1.0) < 1e-6
+
+
+def test_spherical_kmeans_finds_separated_directions_and_is_deterministic():
+    gen = torch.Generator().manual_seed(0)
+    axes = torch.eye(3)
+    x = torch.cat([axes[i] * (1 + j) + 0.01 * torch.randn(3, generator=gen) for i in range(3) for j in range(20)]).reshape(-1, 3)
+    c = diag.spherical_kmeans(x, 3)
+    assert torch.allclose(c.norm(dim=-1), torch.ones(3), atol=1e-5)
+    # every axis is the best match of exactly one centroid, whatever the scale of the points
+    assert sorted((c @ axes.t()).argmax(dim=-1).tolist()) == [0, 1, 2]
+    assert torch.equal(c, diag.spherical_kmeans(x, 3))
+    assert diag.spherical_kmeans(x[:2], 5).shape == (5, 3)  # fewer points than clusters
