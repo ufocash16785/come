@@ -920,7 +920,7 @@ def main() -> int:
                         scale = p.norm(dim=-1).mean()
                         for h in range(half.shape[1]):
                             cent = spherical_kmeans(half[:, h], p.shape[2], seed=cfg.seed + h)
-                            p[0, h].copy_((cent * scale).to(p))
+                            p[0, h].copy_(cent.to(p) * scale)  # centroids are fitted on the CPU
 
     any_bn = any(sv["is_bn"] for sv in saved.values())
     variants = [("as is", "as is", "as is"), ("unit sub-keys", "as is", "unit")]
