@@ -161,6 +161,11 @@ def main() -> int:
             "variant": spec, "new_f1": m["triviaqa_new"]["f1"], "nq_f1": m["nq"]["f1"], "probe_f1": m["triviaqa"]["f1"],
             "gsm8k_nll": m["gsm8k"]["nll"], "gain": gain, "nq_change": nq, "probe_change": pr,
             "tok": m["triviaqa_new"]["gen_tokens_mean"], "seconds": round(time.time() - t0, 1),
+            # per-question F1, in the order of the evaluation sets: enables paired comparisons with other runs
+            "per_example_f1": {
+                "triviaqa_new": m["triviaqa_new"]["per_example_f1"], "nq": m["nq"]["per_example_f1"],
+                "triviaqa": m["triviaqa"]["per_example_f1"],
+            },
         }
         records.append(rec)
         print(cu.line(f"[eval_branch] {spec:28s}", m) + f"  tok={rec['tok']:.1f} ({rec['seconds']}s)")
