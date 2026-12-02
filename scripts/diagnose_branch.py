@@ -67,6 +67,20 @@ behaviour goes through the branch output. Four questions:
                    is reported. A fixed set makes the buckets comparable even
                    though they hold very different numbers of tokens.
 
+ 10. geometry      Why do different tokens pick the same slots: the queries or the
+                   sub-keys? Descriptive: per position bucket, how alike the
+                   normalised queries are (`cos` = mean pairwise cosine,
+                   `common` = share of the query energy in the mean vector);
+                   per sub-key table, the spread of key norms, the effective
+                   rank, and the rank correlation of a sub-key's usage with its
+                   norm and with its score under the mean query. Interventions
+                   (routing only, no training, state restored afterwards):
+                   re-estimate the query BatchNorm statistics on QA-format
+                   text (unwritten probe + NQ questions, bare and 5-shot);
+                   rescale every sub-key to the same norm; both. Each reports
+                   the slot concentration again on background chunks and on
+                   the written facts. Chain step 0 and base bank 0 only.
+
 Role boundaries come from token counts of the prompt pieces and can be off by
 one token where the tokenizer merges across a boundary.
 
@@ -168,10 +182,10 @@ def bucket_shares(ids: torch.Tensor, w: torch.Tensor, pos: torch.Tensor, masks: 
 
 
 @torch.no_grad()
-def background_stats(model, mounted, batches: list, device) -> dict:
+def background_stats(model, mounted, batches: list, device, queries: bool = False) -> dict:
     """Routing of background LM chunks ([B, T] token ids, no padding), in the
     same layout as forward_stats (ids / w per chain step, pos per token)."""
-    per_layer = {i: {"ids": [], "w": [], "pos": []} for i in mounted}
+    per_layer = {i: {"ids": [], "w": [], "pos": [], "q": []} for i in mounted}
     for batch in batches:
         model(input_ids=batch.to(device))
         b, t = batch.shape
@@ -181,7 +195,54 @@ def background_stats(model, mounted, batches: list, device) -> dict:
             per_layer[idx]["ids"].append([x.cpu().reshape(b * t, *x.shape[2:]) for x in mem._step_indices])
             per_layer[idx]["w"].append([x.float().cpu().reshape(b * t, *x.shape[2:]) for x in mem._step_weights])
             per_layer[idx]["pos"].append(pos)
+            if queries:
+                q = mem._step_queries[0].float().cpu()
+                per_layer[idx]["q"].append(q.reshape(b * t, *q.shape[2:]))
     return per_layer
+
+
+def spearman(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Rank correlation of two 1-D tensors (ties broken by order)."""
+    ra = a.double().argsort().argsort().double()
+    rb = b.double().argsort().argsort().double()
+    ra, rb = ra - ra.mean(), rb - rb.mean()
+    return float((ra * rb).sum() / (ra.norm() * rb.norm()).clamp_min(1e-12))
+
+
+def query_geometry(q: torch.Tensor, pos: torch.Tensor) -> list:
+    """q: [N, h, d_q] normalised queries; pos: [N]. Per position bucket, mean
+    over heads of: mean pairwise cosine (||mean unit vector||^2, biased up by
+    about 1/tokens), share of the energy in the mean vector, mean norm."""
+    rows = []
+    for lo, hi in BUCKETS:
+        m = (pos >= lo) & (pos <= hi)
+        if not m.any():
+            continue
+        x = q[m].double()
+        unit = torch.nn.functional.normalize(x, dim=-1)
+        rows.append({
+            "positions": f"{lo}" if lo == hi else (f"{lo}+" if hi >= 10 ** 9 else f"{lo}-{hi}"),
+            "tokens": int(m.sum()),
+            "cos": float(unit.mean(0).norm(dim=-1).pow(2).mean()),
+            "common": float((x.mean(0).norm(dim=-1).pow(2) / x.pow(2).sum(-1).mean(0).clamp_min(1e-12)).mean()),
+            "norm": float(x.norm(dim=-1).mean()),
+        })
+    return rows
+
+
+def key_geometry(keys: torch.Tensor) -> dict:
+    """keys: [h, m, d_half] sub-key table of one chain step. Mean over heads of
+    the key-norm spread and of the effective rank exp(entropy of s^2 / sum s^2)."""
+    k = keys.double()
+    norms = k.norm(dim=-1)  # [h, m]
+    s2 = torch.linalg.svdvals(k).pow(2)
+    p = s2 / s2.sum(-1, keepdim=True).clamp_min(1e-12)
+    eff = torch.exp(-(p * p.clamp_min(1e-300).log()).sum(-1))
+    return {
+        "norm_min": float(norms.min(-1).values.mean()), "norm_median": float(norms.median(-1).values.mean()),
+        "norm_max": float(norms.max(-1).values.mean()), "effective_rank": float(eff.mean()),
+        "max_rank": int(min(k.shape[-2], k.shape[-1])),
+    }
 
 
 def distinct_per_row(x: torch.Tensor) -> torch.Tensor:
@@ -334,12 +395,12 @@ def interpolate(init: dict, final: dict, alpha: float) -> dict:
 
 
 @torch.no_grad()
-def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16, fewshot=None) -> dict:
+def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16, fewshot=None, queries: bool = False) -> dict:
     """Run the written-fact surface form through the model and collect, per
     layer: branch delta norm / FFN output norm per token, the selected slot
     ids per non-pad token, and the role of each of those tokens. With
     `fewshot` the facts sit in the few-shot prompt instead of the bare form."""
-    per_layer = {i: {"ratio": [], "ids": [], "roles": [], "w": [], "pos": []} for i in mounted}
+    per_layer = {i: {"ratio": [], "ids": [], "roles": [], "w": [], "pos": [], "q": [], "raw": []} for i in mounted}
     captured = {}
 
     def make_hooks(idx, w):
@@ -369,6 +430,9 @@ def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16
             for idx, w in mounted.items():
                 per_layer[idx]["roles"].append(roles)
                 per_layer[idx]["pos"].append(torch.arange(keep.shape[1]).expand(keep.shape)[keep.cpu()])
+                if queries:  # chain step 0 only
+                    per_layer[idx]["q"].append(w.memory._step_queries[0].float().cpu()[keep.cpu()])
+                    per_layer[idx]["raw"].append(w.memory._step_raw_queries[0].float().cpu()[keep.cpu()])
                 per_layer[idx]["w"].append([sw.float().cpu()[keep.cpu()] for sw in w.memory._step_weights])
                 per_layer[idx]["ratio"].append(captured[(idx, "ratio")][keep].cpu())
                 # one [n_tokens, h, k] tensor per chain step
@@ -715,6 +779,123 @@ def main() -> int:
                     f"        {r['bg_hot']:6.1%} ({r['bg_hot_weighted']:6.1%})"
                 )
         report["position"][layer] = {"hot_overlap": overlap, "background_accesses_on_qa_hot": bg_on_qa_hot, "rows": layer_rows}
+
+    # ---- section 10: query / sub-key geometry and two routing interventions ----
+    facts_set = role_sets["facts"]
+    calib = sets["probe"] + sets["nq"]  # unwritten questions: BatchNorm statistics never see the written facts
+
+    def routing_sources(want_q: bool) -> dict:
+        return {
+            "background": background_stats(model, mounted, bg_batches, device, queries=want_q),
+            "bare/facts": forward_stats(model, mounted, tok, device, facts_set, queries=want_q),
+            "5shot/facts": forward_stats(model, mounted, tok, device, facts_set, fewshot=fewshot, queries=want_q),
+        }
+
+    base_src = routing_sources(True)
+    calib_raw = {
+        c: forward_stats(model, mounted, tok, device, calib, fewshot=shots, queries=True) for c, shots in contexts.items()
+    }
+    report["geometry"] = {}
+    saved = {}
+    for idx, wr in mounted.items():
+        layer, mem = str(idx), wr.memory
+        side = cfg.bank_grid_sides[0]
+        bank = mem.banks[0]
+        geo = {"queries": {}, "keys": {}, "usage_rank_corr": {}}
+        print(f"\n[diagnose] layer {idx}: normalised queries by position (mean over heads)")
+        print("    source          positions   tokens   cos     common   |q|")
+        for name, st in base_src.items():
+            rows = query_geometry(torch.cat(st[idx]["q"]), torch.cat(st[idx]["pos"]))
+            geo["queries"][name] = rows
+            for r in rows:
+                print(f"    {name:14s}  {r['positions']:>9s}  {r['tokens']:7d}   {r['cos']:.3f}   {r['common']:.3f}   {r['norm']:.2f}")
+        # usage of each sub-key on 5shot/facts (softmax-weighted), per head
+        st = base_src["5shot/facts"][idx]
+        ids0 = torch.cat([chunk[0] for chunk in st["ids"]])[..., : mem.k]
+        w0 = torch.cat([chunk[0] for chunk in st["w"]])[..., : mem.k].double()
+        in_bank = ids0 < side * side
+        q_mean = torch.cat(st["q"]).double().mean(0)  # [h, d_q]
+        q1m, q2m = q_mean.chunk(2, dim=-1)
+        print("    sub-keys (chain step 0, mean over heads); usage = softmax-weighted, on 5shot/facts")
+        print("    table   norm min/median/max      effective rank   corr(usage, norm)   corr(usage, score under mean query)")
+        for tname, table, qm, axis in (("keys1", bank.keys1[0], q1m, "row"), ("keys2", bank.keys2[0], q2m, "col")):
+            tbl = table.detach().float().cpu()
+            kg = key_geometry(tbl)
+            c_norm, c_score = [], []
+            for h in range(tbl.shape[0]):
+                sel = ids0[:, h][in_bank[:, h]]
+                part = sel // side if axis == "row" else sel % side
+                usage = torch.bincount(part.reshape(-1), weights=w0[:, h][in_bank[:, h]].reshape(-1), minlength=side)
+                c_norm.append(spearman(usage, tbl[h].norm(dim=-1)))
+                c_score.append(spearman(usage, tbl[h].double() @ qm[h]))
+            kg["corr_usage_norm"] = sum(c_norm) / len(c_norm)
+            kg["corr_usage_mean_query_score"] = sum(c_score) / len(c_score)
+            geo["keys"][tname] = kg
+            print(
+                f"    {tname}   {kg['norm_min']:.3f} / {kg['norm_median']:.3f} / {kg['norm_max']:.3f}     "
+                f"{kg['effective_rank']:6.1f} of {kg['max_rank']}       {kg['corr_usage_norm']:+.3f}              {kg['corr_usage_mean_query_score']:+.3f}"
+            )
+        report["geometry"][layer] = geo
+        bn = getattr(mem.query_norms[0], "norm", None)
+        is_bn = isinstance(bn, torch.nn.BatchNorm1d)
+        raw = torch.cat([torch.cat(calib_raw[c][idx]["raw"]) for c in contexts]).double()
+        saved[idx] = {
+            "keys1": bank.keys1.detach().clone(), "keys2": bank.keys2.detach().clone(),
+            "mean": bn.running_mean.clone() if is_bn else None, "var": bn.running_var.clone() if is_bn else None,
+            "new_mean": raw.mean(0), "new_var": raw.var(0, unbiased=False), "is_bn": is_bn, "calib_tokens": raw.shape[0],
+        }
+
+    def apply(recal: bool, unit: bool) -> None:
+        with torch.no_grad():
+            for idx, wr in mounted.items():
+                mem, sv = wr.memory, saved[idx]
+                bank = mem.banks[0]
+                bank.keys1.copy_(sv["keys1"])
+                bank.keys2.copy_(sv["keys2"])
+                if sv["is_bn"]:
+                    bn = mem.query_norms[0].norm
+                    bn.running_mean.copy_(sv["new_mean"].to(bn.running_mean) if recal else sv["mean"])
+                    bn.running_var.copy_(sv["new_var"].to(bn.running_var) if recal else sv["var"])
+                if unit:  # same norm for every sub-key; the mean norm keeps the softmax temperature comparable
+                    for p in (bank.keys1, bank.keys2):
+                        p.copy_(torch.nn.functional.normalize(p, dim=-1) * p.norm(dim=-1).mean())
+
+    any_bn = any(sv["is_bn"] for sv in saved.values())
+    variants = [("as is", False, False), ("unit sub-keys", False, True)]
+    if any_bn:
+        variants += [("BN re-estimated on QA", True, False), ("both", True, True)]
+    else:
+        print("[diagnose] query norm is not BatchNorm: the re-estimation variants are skipped")
+    interventions = []
+    first = next(iter(mounted))
+    print(
+        f"\n[diagnose] routing interventions (layer {first}; BatchNorm statistics from {saved[first]['calib_tokens']} probe + NQ tokens)"
+    )
+    print("    variant                 source        slots eff share   top1%   w.top1%   rows eff   cols eff")
+    side = cfg.bank_grid_sides[0]
+    try:
+        for name, recal, unit in variants:
+            apply(recal, unit)
+            src = base_src if not (recal or unit) else routing_sources(False)
+            for sname, st in src.items():
+                e = st[first]
+                g = grid_usage(
+                    torch.cat([step for chunk in e["ids"] for step in chunk]), side, 0,
+                    torch.cat([step for chunk in e["w"] for step in chunk]),
+                )
+                interventions.append({
+                    "variant": name, "source": sname, "slots_effective_share": g["slots"]["effective"] / g["slots"]["n"],
+                    "top1pct": g["slots"]["top1pct_share"], "top1pct_weighted": g["slots_weighted"]["top1pct_share"],
+                    "rows_effective": g["rows"]["effective"], "cols_effective": g["cols"]["effective"],
+                })
+                r = interventions[-1]
+                print(
+                    f"    {name:22s}  {sname:12s}  {r['slots_effective_share']:8.2%}        {r['top1pct']:6.1%}  {r['top1pct_weighted']:6.1%}"
+                    f"    {r['rows_effective']:6.1f}     {r['cols_effective']:6.1f}"
+                )
+    finally:
+        apply(False, False)
+    report["interventions"] = interventions
 
     # ---- section 5: prompt transfer ----
     if args.transfer:

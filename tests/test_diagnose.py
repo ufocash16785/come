@@ -121,3 +121,23 @@ def test_bucket_shares_by_position_plain_and_weighted():
     assert [r["positions"] for r in rows] == ["0", "4-15"]
     assert rows[0]["tokens"] == 1 and rows[0]["hot"] == 0.5 and abs(rows[0]["hot_weighted"] - 0.9) < 1e-6
     assert rows[1]["hot"] == 0.0 and rows[1]["hot_weighted"] == 0.0
+
+
+def test_spearman_and_query_geometry_extremes():
+    a = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    assert abs(diag.spearman(a, a * 10) - 1.0) < 1e-9
+    assert abs(diag.spearman(a, -a) + 1.0) < 1e-9
+    same = torch.ones(6, 2, 4)  # every query identical
+    r = diag.query_geometry(same, torch.zeros(6, dtype=torch.long))[0]
+    assert abs(r["cos"] - 1.0) < 1e-9 and abs(r["common"] - 1.0) < 1e-9
+    opposite = torch.cat([torch.ones(3, 1, 4), -torch.ones(3, 1, 4)])  # mean vector is zero
+    r = diag.query_geometry(opposite, torch.zeros(6, dtype=torch.long))[0]
+    assert r["cos"] < 1e-9 and r["common"] < 1e-9
+
+
+def test_key_geometry_rank_and_norms():
+    eye = torch.eye(4).unsqueeze(0)  # one head, 4 orthonormal sub-keys
+    g = diag.key_geometry(eye)
+    assert abs(g["effective_rank"] - 4.0) < 1e-6 and abs(g["norm_max"] - 1.0) < 1e-9
+    same = torch.ones(1, 4, 4)  # rank 1
+    assert abs(diag.key_geometry(same)["effective_rank"] - 1.0) < 1e-6

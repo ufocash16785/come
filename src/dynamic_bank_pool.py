@@ -197,6 +197,8 @@ class DynamicCoEPEERLayer(nn.Module):
         self._step_indices: List[torch.Tensor] = []  # flattened global ids, every step
         self._last_bank_ids: List[torch.Tensor] = []  # per-step bank-id of each selected slot
         self._step_weights: List[torch.Tensor] = []  # softmax weight of each selected slot, every step
+        self._step_queries: List[torch.Tensor] = []  # normalised query [B,T,h,d_q], every step
+        self._step_raw_queries: List[torch.Tensor] = []  # query projection before the norm [B,T,h*d_q]
 
     @property
     def gamma(self) -> torch.Tensor:
@@ -215,8 +217,11 @@ class DynamicCoEPEERLayer(nn.Module):
 
         r_idx = 0 if self.cfg.router_sharing == "shared" else step_t
         B, T, _ = z.shape
-        q = self.query_norms[r_idx](self.query_projs[r_idx](z))
+        raw = self.query_projs[r_idx](z)
+        q = self.query_norms[r_idx](raw)
         q = q.view(B, T, self.h, self.query_dim)
+        self._step_raw_queries.append(raw.detach())
+        self._step_queries.append(q.detach())
         q1, q2 = q.chunk(2, dim=-1)
         return q1, q2
 
@@ -362,6 +367,8 @@ class DynamicCoEPEERLayer(nn.Module):
         self._step_indices = []
         self._last_bank_ids = []
         self._step_weights = []
+        self._step_queries = []
+        self._step_raw_queries = []
         acc = torch.zeros_like(x)
         for t in range(self.C):
             basis = x + acc if (self.cfg.inner_residual and t > 0) else x
