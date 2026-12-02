@@ -109,3 +109,15 @@ def test_split_update_partitions_the_update():
     total = h["0"]["banks.0.w_up.weight"] + c["0"]["banks.0.w_up.weight"]
     assert torch.equal(total, final["0"]["banks.0.w_up.weight"])
     assert torch.equal(h["0"]["banks.0.keys1"], final["0"]["banks.0.keys1"])
+
+
+def test_bucket_shares_by_position_plain_and_weighted():
+    # two tokens (positions 0 and 5), one head, k=2
+    ids = torch.tensor([[[0, 1]], [[2, 3]]])
+    w = torch.tensor([[[0.9, 0.1]], [[0.5, 0.5]]])
+    pos = torch.tensor([0, 5])
+    masks = {"hot": torch.tensor([True, False, False, False])}
+    rows = diag.bucket_shares(ids, w, pos, masks)
+    assert [r["positions"] for r in rows] == ["0", "4-15"]
+    assert rows[0]["tokens"] == 1 and rows[0]["hot"] == 0.5 and abs(rows[0]["hot_weighted"] - 0.9) < 1e-6
+    assert rows[1]["hot"] == 0.0 and rows[1]["hot_weighted"] == 0.0

@@ -57,6 +57,15 @@ behaviour goes through the branch output. Four questions:
                    hot slots only, then to all other slots only, and score fact
                    F1 and NQ F1. Shows whether the stored gain sits in slots
                    every input reads or in slots specific to the facts.
+  9. position      Is the concentration on QA text about WHAT the text is or
+                   WHERE in the sequence the token sits? Two fixed slot sets:
+                   `qa_hot` (the hot set of section 8) and `bg_hot` (the busiest
+                   1% on background text, from the warm-up checkpoint counts).
+                   For background chunks and for each QA context, tokens are
+                   bucketed by position in the sequence and the share of
+                   selections (plain and softmax-weighted) landing on each set
+                   is reported. A fixed set makes the buckets comparable even
+                   though they hold very different numbers of tokens.
 
 Role boundaries come from token counts of the prompt pieces and can be off by
 one token where the tokenizer merges across a boundary.
@@ -76,7 +85,7 @@ import torch
 
 from backbone import load_backbone
 from continual import encode_fact, fact_loss, make_fact_batch
-from data import build_qa_prompt
+from data import TokenStream, build_qa_prompt
 from evaluate import eval_qa
 from parallel_mount import (
     N_BASE_KEY,
@@ -134,6 +143,45 @@ def role_batch(tok, facts: list, fewshot=None) -> torch.Tensor:
     for i, r in enumerate(rows):
         out[i, : len(r)] = torch.tensor(r)
     return out
+
+
+BUCKETS = ((0, 0), (1, 3), (4, 15), (16, 63), (64, 10 ** 9))
+
+
+def bucket_shares(ids: torch.Tensor, w: torch.Tensor, pos: torch.Tensor, masks: dict) -> list:
+    """Per position bucket: tokens, and for every slot set in `masks` (bool per
+    global slot id) the share of selections on it, plain and softmax-weighted.
+    ids / w: [N, h, k]; pos: [N]."""
+    rows = []
+    for lo, hi in BUCKETS:
+        m = (pos >= lo) & (pos <= hi)
+        if not m.any():
+            continue
+        sel, sw = ids[m], w[m].double()
+        row = {"positions": f"{lo}" if lo == hi else (f"{lo}+" if hi >= 10 ** 9 else f"{lo}-{hi}"), "tokens": int(m.sum())}
+        for name, mask in masks.items():
+            on = mask[sel]
+            row[name] = float(on.double().mean())
+            row[f"{name}_weighted"] = float((sw * on).sum() / sw.sum().clamp_min(1e-12))
+        rows.append(row)
+    return rows
+
+
+@torch.no_grad()
+def background_stats(model, mounted, batches: list, device) -> dict:
+    """Routing of background LM chunks ([B, T] token ids, no padding), in the
+    same layout as forward_stats (ids / w per chain step, pos per token)."""
+    per_layer = {i: {"ids": [], "w": [], "pos": []} for i in mounted}
+    for batch in batches:
+        model(input_ids=batch.to(device))
+        b, t = batch.shape
+        pos = torch.arange(t).repeat(b)
+        for idx, wr in mounted.items():
+            mem = wr.memory
+            per_layer[idx]["ids"].append([x.cpu().reshape(b * t, *x.shape[2:]) for x in mem._step_indices])
+            per_layer[idx]["w"].append([x.float().cpu().reshape(b * t, *x.shape[2:]) for x in mem._step_weights])
+            per_layer[idx]["pos"].append(pos)
+    return per_layer
 
 
 def distinct_per_row(x: torch.Tensor) -> torch.Tensor:
@@ -291,7 +339,7 @@ def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16
     layer: branch delta norm / FFN output norm per token, the selected slot
     ids per non-pad token, and the role of each of those tokens. With
     `fewshot` the facts sit in the few-shot prompt instead of the bare form."""
-    per_layer = {i: {"ratio": [], "ids": [], "roles": [], "w": []} for i in mounted}
+    per_layer = {i: {"ratio": [], "ids": [], "roles": [], "w": [], "pos": []} for i in mounted}
     captured = {}
 
     def make_hooks(idx, w):
@@ -320,6 +368,7 @@ def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16
             roles = role_batch(tok, facts[s : s + batch_size], fewshot)[keep.cpu()]
             for idx, w in mounted.items():
                 per_layer[idx]["roles"].append(roles)
+                per_layer[idx]["pos"].append(torch.arange(keep.shape[1]).expand(keep.shape)[keep.cpu()])
                 per_layer[idx]["w"].append([sw.float().cpu()[keep.cpu()] for sw in w.memory._step_weights])
                 per_layer[idx]["ratio"].append(captured[(idx, "ratio")][keep].cpu())
                 # one [n_tokens, h, k] tensor per chain step
@@ -387,6 +436,7 @@ def main() -> int:
     parser.add_argument("--alphas", default="0,0.25,0.5,1.0", help="interpolation points of section 4")
     parser.add_argument("--eval-n", type=int, default=300, help="questions per set in section 4")
     parser.add_argument("--out", default=None, help="result file (default results/diagnose.jsonl)")
+    parser.add_argument("--bg-batches", type=int, default=16, help="background chunks batches for section 9")
     parser.add_argument("--transfer", action="store_true", help="section 5: score the written facts under other prompts")
     args = parser.parse_args()
     cfg = build_config(args)
@@ -623,6 +673,48 @@ def main() -> int:
         print(f"    {name:15s}  fact F1={f['f1']:6.2f}  NQ F1={n['f1']:6.2f}")
     load_memory_state_dict(mounted, final)
     report["hot_cold"] = {"layers": hot_info, "rows": split_rows}
+
+    # ---- section 9: position vs content ----
+    bg_batches = TokenStream(protocol["background_val"], tok, cfg.seq_len, cfg.micro_batch_size, cycle=False).take(args.bg_batches)
+    bg_stats = background_stats(model, mounted, bg_batches, device)
+    report["position"] = {}
+    for idx in mounted:
+        layer = str(idx)
+        n_slots = hot[layer].numel()
+        top = max(1, -(-n_slots // 100))
+        bg_ids = torch.cat([chunk[0] for chunk in bg_stats[idx]["ids"]])
+        counts, source = None, "this background sample"
+        if background_counts is not None:
+            counts = background_counts.get(idx, background_counts.get(layer))
+            source = "warm-up checkpoint counts"
+        if counts is None:
+            counts = torch.bincount(bg_ids.reshape(-1), minlength=n_slots)
+        counts = counts.cpu().double()
+        bg_hot = torch.zeros(n_slots, dtype=torch.bool)
+        bg_hot[counts.topk(top).indices] = True
+        masks = {"qa_hot": hot[layer], "bg_hot": bg_hot}
+        overlap = float((hot[layer] & bg_hot).sum()) / top
+        bg_on_qa_hot = float(counts[hot[layer]].sum() / counts.sum().clamp_min(1e-12))
+        print(
+            f"\n[diagnose] layer {idx}: qa_hot vs bg_hot ({source}): {overlap:.1%} of the {top} slots are in both;"
+            f" qa_hot takes {bg_on_qa_hot:.1%} of the background accesses"
+        )
+        print("    source          positions   tokens   on qa_hot (weighted)   on bg_hot (weighted)")
+        sources = {"background": bg_stats[idx]}
+        sources.update({f"{c}/{n}": st[idx] for (c, n), st in role_final.items()})
+        layer_rows = {}
+        for name, st in sources.items():
+            rows = bucket_shares(
+                torch.cat([chunk[0] for chunk in st["ids"]]), torch.cat([chunk[0] for chunk in st["w"]]),
+                torch.cat(st["pos"]), masks,
+            )
+            layer_rows[name] = rows
+            for r in rows:
+                print(
+                    f"    {name:14s}  {r['positions']:>9s}  {r['tokens']:7d}   {r['qa_hot']:6.1%} ({r['qa_hot_weighted']:6.1%})"
+                    f"        {r['bg_hot']:6.1%} ({r['bg_hot_weighted']:6.1%})"
+                )
+        report["position"][layer] = {"hot_overlap": overlap, "background_accesses_on_qa_hot": bg_on_qa_hot, "rows": layer_rows}
 
     # ---- section 5: prompt transfer ----
     if args.transfer:

@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 70 個通過；換機接手請先讀 §13.4） |
+| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 71 個通過；換機接手請先讀 §13.4） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -733,7 +733,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 - **grid usage**：256 列／256 行各自的有效使用數（`exp(熵)`）、最忙 1%（3 列）的佔比、一次 top-k 橫跨幾個不同的列與行、被改動 slot 在列／行上的分佈。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 70 passed
+./run.sh -m pytest -q tests                                                     # 應為 71 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<M1：..._lr3e-3_s8_values_fsmix>_final.pt
 ./run.sh scripts/diagnose_branch.py --final checkpoints/<C2：..._lr3e-3_s8_values_ci>_final.pt
 ```
@@ -796,7 +796,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 - **hot / cold**：hot = 5-shot／NQ 上最忙的 1% slot。把更新（最終 − 暖身）只套在 hot slot、或只套在其餘 slot，各量一次事實 F1 與 NQ F1（300 題子集，雜訊約 ±2），和既有的 alpha=0、alpha=1 比。
 
 ```
-./run.sh -m pytest -q tests                                                     # 應為 70 passed
+./run.sh -m pytest -q tests                                                     # 應為 71 passed
 ./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
 ```
 
@@ -844,6 +844,32 @@ hot = 5-shot／NQ 上最忙的 656 個 slot（全部被改動過，只佔 `|Δw_
 
 **成本（4090 回報，取自 `results/runs.jsonl` 的 `elapsed_s`）**：stage 3 累計 439.9 分鐘、平均每筆 7.9 分鐘；`diagnose_branch.py` 每支約 1.5–2 分鐘。回報寫 56 筆 stage 3 run，§13.4 記的是 66 筆，差異未查。
 
+**第三輪：位置還是內容？（2026-12-02 新增，使用者選了「先做便宜診斷」；只做過 dry-run，待 4090 實跑）**
+
+`diagnose_branch.py` 新增 position 一段。固定兩組 slot：`qa_hot`（hot／cold 那一段用的、5-shot／NQ 上最忙的 1%）與 `bg_hot`（暖身 checkpoint 背景計數最忙的 1%）。把背景語料的片段（`background_val`，`--bg-batches` 預設 16 批）與四種 QA 上下文的 token 依「在序列中的位置」分成 0、1–3、4–15、16–63、64+ 五桶，回報每桶的選取落在兩組 slot 上的比例（未加權與 softmax 加權）。用固定的 slot 集合，是因為各桶的 token 數差很多，「最忙 1% 的佔比」會隨樣本數變動，不能跨桶比較。另外印出兩組 slot 的重疊比例，以及 `qa_hot` 佔背景存取的比例。
+
+注意：5-shot 上下文的前段位置幾乎都是範例（shots），裸上下文的前段位置就是題目本身；背景片段是從文件中間切出來的，位置 0 沒有前文，但不是文件開頭。
+
+```
+./run.sh -m pytest -q tests                                                     # 應為 71 passed
+./run.sh scripts/diagnose_branch.py --final checkpoints/qwen05b_base_memory_adam_lr3e-3_s8_values_fsmix_final.pt
+```
+
+回報：`qa_hot vs bg_hot` 那一行與其下的 position 表原文。
+
+**判讀（事先訂定；看加權的 `on qa_hot`）**
+
+| 觀察 | 結論 | 下一步 |
+|---|---|---|
+| 背景語料在位置 0–15 的比例 ≥ 60%，在 64+ ≤ 30% | 位置效應：序列前段的隱狀態不論內容都路由到同一群 slot | 重做暖身時要讓分支看到大量短序列／序列開頭；不一定需要 QA 格式的文字 |
+| 背景語料在位置 0–15 ≤ 30%，而 5-shot 的 64+ 仍 ≥ 60% | 內容／格式效應：問答格式的文字本身路由到這群 slot | 重做暖身時要混入 QA 格式的文字 |
+| 背景前段高、QA 後段也高 | 兩種效應都有 | 兩者都要處理 |
+| 其他（例如都在 30%–60%） | 無法判定 | 照實說 |
+| 兩組 slot 重疊 ≥ 50% | QA 的熱門 slot 就是背景的熱門 slot，只是被放大 | load balance 是主要手段 |
+| 重疊 < 20% | QA 有自己的一群 slot，背景語料很少用到 | 暖身語料的涵蓋範圍是主要問題 |
+
+這一輪仍然不動暖身 checkpoint；它只決定「如果要重做暖身，要改什麼」。
+
 ---
 
 ## 10. 程式碼地圖與操作
@@ -880,7 +906,7 @@ hot = 5-shot／NQ 上最忙的 656 個 slot（全部被改動過，只佔 `|Δw_
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 70 passed
+./run.sh -m pytest -q tests                                  # 應為 71 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
@@ -983,7 +1009,7 @@ python -m venv .venv
 **狀態：佇列已清空，4090 閒置，沒有在跑的實驗。** 使用者要換一個 Claude 接手配對。
 
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（66 筆 stage3 run）。
-- **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。**下一步會動到暖身 checkpoint，等使用者決定**；結果與選項在 §9.x 末。
+- **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。使用者決定先做便宜的診斷（位置分桶、兩組熱門 slot 的重疊；第三輪，只做過 dry-run，**尚未交給 4090 跑**），再決定要不要重做暖身；**暖身 checkpoint 不可自行動**。結果、選項與判讀表在 §9.x 末。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。
