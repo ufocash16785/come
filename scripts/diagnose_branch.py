@@ -29,6 +29,26 @@ behaviour goes through the branch output. Four questions:
                    write_fewshot that only works under the exact prompt it was
                    written in shows up as net ~ 0 in the variants.
 
+  6. token roles   Who is being written? Every token is given a role: `shots`
+                   (header and few-shot examples, identical in every prompt),
+                   `template` (the "Q:" and "\nA:" of the target question),
+                   `question`, `answer`. Per role: the branch output size, how
+                   often its selections land on changed slots, and "write
+                   pressure" = the share of ||dLoss/d(branch output)|| that falls
+                   on positions of that role when a fact batch is written at the
+                   warm-up state. A slot is only written through the positions
+                   that select it, so pressure on `shots` / `template` positions
+                   is pressure on slots every other prompt also reads. Measured
+                   in the bare write context and in the 5-shot context.
+  7. grid usage    Product keys address slot (i, j) with score s1(i) + s2(j).
+                   How many of the m rows / m columns are really in use
+                   (exp(entropy)), how much the busiest 1% take, how many
+                   distinct rows / columns one top-k selection spans, and how
+                   the changed slots are spread over rows / columns.
+
+Role boundaries come from token counts of the prompt pieces and can be off by
+one token where the tokenizer merges across a boundary.
+
 Only a dry-run was done off the 4090; numbers from a dry-run mean nothing.
 """
 from __future__ import annotations
@@ -43,7 +63,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch
 
 from backbone import load_backbone
-from continual import make_fact_batch
+from continual import encode_fact, fact_loss, make_fact_batch
+from data import build_qa_prompt
 from evaluate import eval_qa
 from parallel_mount import (
     N_BASE_KEY,
@@ -77,6 +98,122 @@ def token_sets(protocol: dict, n: int) -> dict:
     }
 
 
+ROLES = ("shots", "template", "question", "answer")
+
+
+def token_roles(tok, fact: dict, fewshot=None) -> list:
+    """Role index (into ROLES) of every token of `encode_fact(tok, fact, fewshot)`."""
+    seq, n_prompt = encode_fact(tok, fact, fewshot)
+    n_shots = 0
+    if fewshot is not None:
+        full = build_qa_prompt(fewshot, fact["question"])
+        tail = f"Q: {fact['question'].strip()}\nA:"
+        n_shots = min(len(tok.encode(full[: len(full) - len(tail)])), n_prompt)
+    n_pre = min(len(tok.encode("Q:")), n_prompt - n_shots)
+    n_suf = min(len(tok.encode("\nA:")), n_prompt - n_shots - n_pre)
+    n_q = n_prompt - n_shots - n_pre - n_suf
+    return [0] * n_shots + [1] * n_pre + [2] * n_q + [1] * n_suf + [3] * (len(seq) - n_prompt)
+
+
+def role_batch(tok, facts: list, fewshot=None) -> torch.Tensor:
+    """[B, T] role ids padded with -1, aligned with make_fact_batch."""
+    rows = [token_roles(tok, f, fewshot) for f in facts]
+    out = torch.full((len(rows), max(len(r) for r in rows)), -1, dtype=torch.long)
+    for i, r in enumerate(rows):
+        out[i, : len(r)] = torch.tensor(r)
+    return out
+
+
+def distinct_per_row(x: torch.Tensor) -> torch.Tensor:
+    """Number of distinct values in each row of a [M, k] integer tensor."""
+    srt = x.sort(dim=-1).values
+    return (srt[:, 1:] != srt[:, :-1]).sum(-1) + 1
+
+
+def concentration(values: torch.Tensor, n: int) -> dict:
+    """How evenly `values` (ids in [0, n)) use the n bins."""
+    counts = torch.bincount(values.reshape(-1), minlength=n).double()
+    p = counts / counts.sum().clamp_min(1)
+    nz = p[p > 0]
+    top = max(1, -(-n // 100))  # ceil(n / 100): the busiest 1%
+    return {
+        "n": n,
+        "used": int((counts > 0).sum()),
+        "effective": float(torch.exp(-(nz * nz.log()).sum())),
+        "top1pct_share": float(p.sort(descending=True).values[:top].sum()),
+    }
+
+
+def grid_usage(ids: torch.Tensor, side: int, offset: int = 0) -> dict:
+    """Row / column usage of one side x side bank. ids: [N, h, k] global slot
+    ids; selections outside this bank are ignored."""
+    local = ids - offset
+    valid = (local >= 0) & (local < side * side)
+    rows, cols = local // side, local % side
+    whole = valid.all(-1).reshape(-1)  # selections that lie entirely in this bank
+    k = ids.shape[-1]
+    out = {
+        "rows": concentration(rows[valid], side),
+        "cols": concentration(cols[valid], side),
+        "slots": concentration(local[valid], side * side),
+        "k": k,
+    }
+    for name, t in (("rows", rows), ("cols", cols)):
+        flat = t.reshape(-1, k)[whole]
+        out[f"distinct_{name}_per_selection"] = float(distinct_per_row(flat).double().mean()) if flat.numel() else float("nan")
+    return out
+
+
+def changed_grid(norms: torch.Tensor, side: int) -> dict:
+    """Spread of the w_up change of one bank over its rows and columns."""
+    mass = norms.reshape(side, side).double()
+    total = mass.sum().clamp_min(1e-12)
+    top = max(1, -(-side // 100))
+    out = {}
+    for name, axis in (("rows", 1), ("cols", 0)):
+        m = mass.sum(axis)
+        out[name] = {
+            "touched": int((m > 0).sum()),
+            "top1pct_mass_share": float(m.sort(descending=True).values[:top].sum() / total),
+        }
+    return out
+
+
+def write_pressure(model, mounted, tok, device, facts: list, fewshot=None, batch_size: int = 8) -> dict:
+    """Per layer and role: sum of ||dLoss/d(branch output)|| over positions and
+    the number of positions. The gradient w.r.t. the wrapper output equals the
+    gradient w.r.t. the branch delta (the FFN output is added to it)."""
+    acc = {i: {"grad": torch.zeros(len(ROLES), dtype=torch.double), "tokens": torch.zeros(len(ROLES), dtype=torch.double)} for i in mounted}
+    probes = {}
+
+    def make_hook(idx):
+        def post(_mod, _args, out):
+            probes[idx] = torch.zeros_like(out, requires_grad=True)
+            return out + probes[idx]
+
+        return post
+
+    handles = [w.register_forward_hook(make_hook(idx)) for idx, w in mounted.items()]
+    try:
+        for s in range(0, len(facts), batch_size):
+            chunk = facts[s : s + batch_size]
+            batch = make_fact_batch(tok, chunk, device, fewshot)
+            roles = role_batch(tok, chunk, fewshot)
+            with torch.enable_grad():
+                loss = fact_loss(model, batch)
+                grads = torch.autograd.grad(loss, [probes[i] for i in mounted])
+            for idx, g in zip(mounted, grads):
+                norm = g.float().norm(dim=-1).cpu().double()  # [B, T]
+                for r in range(len(ROLES)):
+                    sel = roles == r
+                    acc[idx]["grad"][r] += norm[sel].sum()
+                    acc[idx]["tokens"][r] += sel.sum()
+    finally:
+        for h in handles:
+            h.remove()
+    return acc
+
+
 def interpolate(init: dict, final: dict, alpha: float) -> dict:
     out = {}
     for layer, state in init.items():
@@ -91,11 +228,12 @@ def interpolate(init: dict, final: dict, alpha: float) -> dict:
 
 
 @torch.no_grad()
-def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16) -> dict:
+def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16, fewshot=None) -> dict:
     """Run the written-fact surface form through the model and collect, per
-    layer: branch delta norm / FFN output norm per token, and the selected
-    slot ids per non-pad token."""
-    per_layer = {i: {"ratio": [], "ids": []} for i in mounted}
+    layer: branch delta norm / FFN output norm per token, the selected slot
+    ids per non-pad token, and the role of each of those tokens. With
+    `fewshot` the facts sit in the few-shot prompt instead of the bare form."""
+    per_layer = {i: {"ratio": [], "ids": [], "roles": []} for i in mounted}
     captured = {}
 
     def make_hooks(idx, w):
@@ -118,10 +256,12 @@ def forward_stats(model, mounted, tok, device, facts: list, batch_size: int = 16
         handles.append(w.register_forward_hook(post))
     try:
         for s in range(0, len(facts), batch_size):
-            batch = make_fact_batch(tok, facts[s : s + batch_size], device)
+            batch = make_fact_batch(tok, facts[s : s + batch_size], device, fewshot)
             model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
             keep = batch["attention_mask"].bool()
+            roles = role_batch(tok, facts[s : s + batch_size], fewshot)[keep.cpu()]
             for idx, w in mounted.items():
+                per_layer[idx]["roles"].append(roles)
                 per_layer[idx]["ratio"].append(captured[(idx, "ratio")][keep].cpu())
                 # one [n_tokens, h, k] tensor per chain step
                 per_layer[idx]["ids"].append([ids.cpu()[keep.cpu()] for ids in w.memory._step_indices])
@@ -230,10 +370,22 @@ def main() -> int:
     report = {"final": final_name, "dry_run": args.dry_run, "layers": {}}
 
     # ---- sections 1-3: size, slot sharing, address drift ----
+    fewshot = protocol["fewshot"][: cfg.n_fewshot]
+    role_sets = {"facts": sets["facts_early"] + sets["facts_late"], "nq": sets["nq"]}
+    contexts = {"bare": None, "5shot": fewshot}
     load_memory_state_dict(mounted, init)
     stats_init = {name: forward_stats(model, mounted, tok, device, facts) for name, facts in sets.items()}
+    role_init = {
+        (c, n): forward_stats(model, mounted, tok, device, facts, fewshot=shots)
+        for c, shots in contexts.items() for n, facts in role_sets.items()
+    }
+    pressure = {c: write_pressure(model, mounted, tok, device, role_sets["facts"], shots) for c, shots in contexts.items()}
     load_memory_state_dict(mounted, final)
     stats_final = {name: forward_stats(model, mounted, tok, device, facts) for name, facts in sets.items()}
+    role_final = {
+        (c, n): forward_stats(model, mounted, tok, device, facts, fewshot=shots)
+        for c, shots in contexts.items() for n, facts in role_sets.items()
+    }
 
     for idx in mounted:
         layer = str(idx)
@@ -274,11 +426,69 @@ def main() -> int:
             float(torch.isin(changed_ids, nq_used).float().mean()) if changed_ids.numel() else 0.0
         )
         print(f"    share of changed slots that NQ tokens also select: {layer_report['changed_slots_also_used_by_nq']:.1%}")
+
+        # ---- section 6: token roles ----
+        layer_report["token_roles"] = {}
+        print("    token roles (write pressure is measured on the facts at the warm-up state)")
+        print("    context set    role       tokens   delta/FFN (warm-up)   sel. on changed   mean |dw_up| sel.   change share   write pressure")
+        for (c, n), st in role_final.items():
+            roles = torch.cat(st[idx]["roles"])
+            ratio = torch.cat(st[idx]["ratio"])
+            ratio0 = torch.cat(role_init[(c, n)][idx]["ratio"])
+            ids0 = torch.cat([chunk[0] for chunk in st[idx]["ids"]])  # chain step 0: [N, h, k]
+            sel_norm = norms[ids0]  # [N, h, k]
+            total_change = float(sel_norm.sum().clamp_min(1e-12))
+            grad = pressure[c][idx]["grad"]
+            rows = {}
+            for r, role in enumerate(ROLES):
+                m = roles == r
+                if not m.any():
+                    continue
+                row = {
+                    "tokens": int(m.sum()),
+                    "ratio_mean": float(ratio[m].mean()), "ratio_mean_warmup": float(ratio0[m].mean()),
+                    "selections_on_changed_slots": float(touched[ids0[m]].float().mean()),
+                    "mean_change_of_selected": float(sel_norm[m].mean()),
+                    "change_share": float(sel_norm[m].sum()) / total_change,
+                    "write_pressure_share": float(grad[r] / grad.sum().clamp_min(1e-12)) if n == "facts" else None,
+                }
+                rows[role] = row
+                wp = "      -" if row["write_pressure_share"] is None else f"{row['write_pressure_share']:7.1%}"
+                print(
+                    f"    {c:7s} {n:6s} {role:9s} {row['tokens']:7d}   {row['ratio_mean']:.4f} ({row['ratio_mean_warmup']:.4f})"
+                    f"      {row['selections_on_changed_slots']:6.1%}           {row['mean_change_of_selected']:.4g}"
+                    f"          {row['change_share']:6.1%}        {wp}"
+                )
+            layer_report["token_roles"][f"{c}/{n}"] = rows
+
+        # ---- section 7: grid usage (base banks) ----
+        layer_report["grid"] = {}
+        offset = 0
+        for b, side in enumerate(cfg.bank_grid_sides):
+            bank_report = {"side": side, "changed": changed_grid(norms[offset : offset + side * side], side), "sets": {}}
+            ch = bank_report["changed"]
+            print(
+                f"    grid usage, bank {b} ({side}x{side}); changed slots touch {ch['rows']['touched']}/{side} rows"
+                f" (busiest 1% hold {ch['rows']['top1pct_mass_share']:.1%} of the change) and {ch['cols']['touched']}/{side} cols"
+                f" ({ch['cols']['top1pct_mass_share']:.1%})"
+            )
+            print("    context set     rows eff/used  top1%    cols eff/used  top1%    distinct rows, cols per top-k    slots eff share  top1%")
+            for (c, n), st in role_final.items():
+                ids_all = torch.cat([step for chunk in st[idx]["ids"] for step in chunk])
+                g = grid_usage(ids_all, side, offset)
+                bank_report["sets"][f"{c}/{n}"] = g
+                print(
+                    f"    {c:7s} {n:6s}  {g['rows']['effective']:6.1f}/{g['rows']['used']:<4d}  {g['rows']['top1pct_share']:6.1%}"
+                    f"   {g['cols']['effective']:6.1f}/{g['cols']['used']:<4d}  {g['cols']['top1pct_share']:6.1%}"
+                    f"    {g['distinct_rows_per_selection']:.2f}, {g['distinct_cols_per_selection']:.2f} of {g['k']}"
+                    f"                 {g['slots']['effective'] / g['slots']['n']:6.2%}        {g['slots']['top1pct_share']:6.1%}"
+                )
+            layer_report["grid"][str(b)] = bank_report
+            offset += side * side
         report["layers"][layer] = layer_report
 
     # ---- section 4: dose-response along the update ----
     alphas = [float(a) for a in args.alphas.split(",")]
-    fewshot = protocol["fewshot"][: cfg.n_fewshot]
     facts_all = protocol["triviaqa_new"]
     fact_idx = spread(len(facts_all), args.eval_n)
     facts_eval = [facts_all[i] for i in fact_idx]

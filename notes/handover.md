@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 65 個通過；換機接手請先讀 §13.4） |
+| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 68 個通過；換機接手請先讀 §13.4） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -721,6 +721,35 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 
 **之後**：依學習率掃描結果決定寫入方式與掛載設計 → 實作並驗證 P1b 的「分數門檻啟用」成長 Bank（或確認加法式的遺忘可接受）→ 補階段 4 的新指標（P11）→ 移植 `growth_controller`（P2）→ 重新設計階段 4 的比較與贏的標準（P9：現行協定下 full FT 無可超越，須先拉長事實流或改贏的定義）→ 升 spec 至 v3.2（閘門改寫為基準建立）。
 
+### 9.x 局部性診斷：token 角色與 product key 列／行集中度（2026-12-02 新增，**待 4090 實跑**）
+
+**動機**：C=1 時這一層的數學就是 PEER 論文的層（product key、softmax over top-k、單神經元專家都相同）。不同的是用法：論文整個模型從頭訓練、PEER 取代 FFN、目標是容量；本專案骨幹凍結、分支並聯在一層、目標是「寫入個別事實而不動其他知識」。PEER 的設計沒有局部性機制：每個 token 一定選出 k 個專家、softmax 權重和為 1、sigmoid 恆正，分支對任何輸入都有量級相近的輸出。既有數字與此一致（寫入後 delta/FFN 在事實 1.37、NQ 1.34；NQ 的選取 99.8% 落在被改動 slot）。以下兩項診斷用來分辨非局部性從哪裡來。**這些是假說，尚無實測。**
+
+`diagnose_branch.py` 新增兩段輸出（只做過 dry-run；不需訓練，讀暖身 checkpoint 與 `--save-branch` 存下的最終分支）：
+
+- **token roles**：每個 token 分成 `shots`（標頭與 few-shot 範例，所有提示都相同）、`template`（目標題的 `Q:` 與 `\nA:`）、`question`、`answer`。每個角色列出 delta/FFN（最終與暖身）、選取落在被改動 slot 的比例、所選 slot 的平均 `|Δw_up|`，以及 **write pressure**：在暖身狀態下寫入一批事實時，`‖∂loss/∂分支輸出‖` 落在該角色位置上的比例。slot 只會經由選到它的位置被寫入，所以落在 `shots`／`template` 位置的壓力就是落在「所有提示都會讀到的 slot」上的壓力。裸寫入與 5-shot 兩種上下文都量。角色邊界用各段 token 數推算，跨界合併的 token 可能差一個。
+- **grid usage**：256 列／256 行各自的有效使用數（`exp(熵)`）、最忙 1%（3 列）的佔比、一次 top-k 橫跨幾個不同的列與行、被改動 slot 在列／行上的分佈。
+
+```
+./run.sh -m pytest -q tests                                                     # 應為 68 passed
+./run.sh scripts/diagnose_branch.py --final checkpoints/<M1：..._lr3e-3_s8_values_fsmix>_final.pt
+./run.sh scripts/diagnose_branch.py --final checkpoints/<C2：..._lr3e-3_s8_values_ci>_final.pt
+```
+
+回報：兩支各自的 `token roles` 表與 `grid usage` 表原文（其餘段落與先前相同，可略）。
+
+**判讀（事先訂定）**
+
+| 觀察（以 M1 的 `5shot / facts` 為主） | 結論 | 下一步 |
+|---|---|---|
+| `shots` + `template` 的 write pressure ≥ 50% | 寫入主要經由所有提示共用的位置 | 做「只在 question／answer 位置讓分支參與寫入」的實驗，比較同增益下的 NQ 與 dNLL |
+| `shots` + `template` 的 write pressure ≤ 25% | 共用位置不是主要通道；非局部性來自內容 token 所選的 slot 本身被共用 | 看 grid usage 與熱門 slot；考慮讓分支有「不回應」的機制（門檻、ReLU 類激活） |
+| 介於 25%–50% | 無法判定 | 明說無法判定，不硬套 |
+| 任一軸的有效列／行數 < 64（m 的 25%），或最忙 3 列／行佔比 ≥ 30% | 位址集中在少數子鍵，product key 的可用位址遠少於 65536 | 屬路由問題（load balance、重做暖身），會動到暖身 checkpoint，先問使用者 |
+| 有效列／行數 ≥ 64 且最忙 3 列／行 < 30% | 位址分散，product key 不是瓶頸 | 不往這個方向投入 |
+
+注意：write pressure 是梯度範數的比例，不等於 slot 實際的位移量（同一批 8 筆事實在相同的 `shots` 位置選到相同 slot，梯度可能相加也可能相消）；「所選 slot 被改動」也只是關聯，不能證明是該 token 造成的。兩者只用來決定要不要做位置限制的寫入實驗。
+
 ---
 
 ## 10. 程式碼地圖與操作
@@ -757,7 +786,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 ### 10.2 常用指令（4090 機器為 WSL，一律用 `./run.sh`）
 
 ```bash
-./run.sh -m pytest -q tests                                  # 應為 65 passed
+./run.sh -m pytest -q tests                                  # 應為 68 passed
 ./run.sh scripts/prepare_data.py                             # 只跑一次（已完成）
 ./run.sh scripts/eval_baseline.py                            # 階段 1
 ./run.sh scripts/mount_and_warmup.py                         # 階段 2，存 checkpoints/qwen05b_base_warmup.pt
@@ -860,7 +889,8 @@ python -m venv .venv
 **狀態：佇列已清空，4090 閒置，沒有在跑的實驗。** 使用者要換一個 Claude 接手配對。
 
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（66 筆 stage3 run）。
-- **新加入的工具**（都已推送並有測試，65 passed）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
+- **2026-12-02 下午新增（開發機，只做過 dry-run，68 passed）**：`diagnose_branch.py` 的 token roles 與 grid usage 兩段診斷，指令與判讀表在 §9.x；**尚未交給 4090 跑**。
+- **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。
 - **等使用者決定（不要在未授權下改動協定）**：
