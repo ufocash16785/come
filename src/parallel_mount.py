@@ -12,7 +12,7 @@ bf16 backbone never forces bf16 parameter updates on the memory.
 from __future__ import annotations
 
 import math
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -128,7 +128,9 @@ PROGRAM_SEGMENTS_KEY = "__program_segments__"
 
 
 def load_memory_state_dict(
-    mounted: Dict[int, ParallelMemoryFFN], state: Dict[str, Dict[str, torch.Tensor]]
+    mounted: Dict[int, ParallelMemoryFFN],
+    state: Dict[str, Dict[str, torch.Tensor]],
+    copy_missing_from: Optional[int] = None,
 ) -> None:
     """Load branch weights, rebuilding any grown banks the snapshot holds.
 
@@ -138,9 +140,34 @@ def load_memory_state_dict(
     base-pool size differs from the layer's is refused: listing a grown
     bank's side in `bank_grid_sides` would silently turn it into a competing
     base bank and compute a different function. `requires_grad` flags are
-    not part of a snapshot -- re-apply freezing after loading."""
+    not part of a snapshot -- re-apply freezing after loading.
+
+    A snapshot can hold fewer layers than the layer list being mounted (the v3
+    warm-up has layer 12 only). Then `copy_missing_from` names a layer that IS in
+    the snapshot, and its whole branch (banks, keys, query projections and norms)
+    initialises the extra layers; `None` (the default) refuses with a message
+    instead of guessing. The checkpoint file is never written."""
+    missing = [idx for idx in mounted if str(idx) not in state]
+    if missing and copy_missing_from is None:
+        raise KeyError(
+            f"the snapshot has no branch for layer(s) {missing}; it holds {sorted(state, key=int)}. "
+            "Mounting more layers than the warm-up checkpoint has needs an initialisation for the new "
+            "ones: pass copy_missing_from=<a layer that is in the snapshot> to start them from that warm "
+            "layer (the checkpoint file is not modified)."
+        )
+    if missing:
+        assert str(copy_missing_from) in state, (
+            f"copy_missing_from={copy_missing_from} is not in the snapshot {sorted(state, key=int)}"
+        )
+        print(
+            f"[mount] layers {missing} are not in the snapshot: their branch is initialised from "
+            f"layer {copy_missing_from}'s warmed weights (the checkpoint is read-only)"
+        )
+
     for idx, w in mounted.items():
-        layer_state = dict(state[str(idx)])
+        layer_state = dict(state[str(idx)] if str(idx) in state else state[str(copy_missing_from)])
+        if str(idx) not in state:
+            layer_state.pop(PROGRAM_SEGMENTS_KEY, None)  # a copied layer carries no chain programs
         mem = w.memory
         n_base = layer_state.pop(N_BASE_KEY, None)  # absent in snapshots older than grown banks
         segments = layer_state.pop(PROGRAM_SEGMENTS_KEY, None)  # absent before v4

@@ -1,6 +1,7 @@
 """spec/come_spec_v3.md §1.2 / §4 stage 2a: a parallel-mounted, zero-init
 memory branch must leave the backbone bit-for-bit unchanged, must freeze
 the backbone, and must start contributing only once it is trained."""
+import pytest  # noqa: E402  (module level; the copy-source test needs it)
 import torch
 
 from backbone import load_backbone
@@ -47,6 +48,27 @@ def test_mount_is_bitwise_identity():
             w.memory.train(train_mode)
         with torch.no_grad():
             assert torch.equal(model(input_ids=ids).logits, ref)
+
+
+def test_snapshot_with_fewer_layers_needs_an_explicit_copy_source():
+    """The v3 warm-up holds layer 12 only. Mounting [6, 12, 18] must refuse with a message
+    by default, and start the extra layers from a warmed layer only when asked -- the
+    checkpoint itself stays read-only."""
+    cfg = _cfg(mount_layer_indices=[1, 2])
+    model, _, _ = load_backbone(cfg, dry_run=True)
+    state = memory_state_dict(mount_memory(model, cfg))
+    single = {"1": state["1"]}  # what a one-layer warm-up looks like
+
+    model2, _, _ = load_backbone(cfg, dry_run=True)
+    mounted = mount_memory(model2, cfg)
+    with pytest.raises(KeyError, match="no branch for layer"):
+        load_memory_state_dict(mounted, single)
+
+    load_memory_state_dict(mounted, single, copy_missing_from=1)
+    warmed = mounted[2].memory.state_dict()
+    for key, val in single["1"].items():
+        if key.startswith("banks."):
+            assert torch.equal(warmed[key], val), f"layer 2 did not start from layer 1's {key}"
 
 
 def test_mount_freezes_backbone_only():

@@ -84,6 +84,13 @@ def main() -> int:
     parser = base_parser(__doc__)
     parser.add_argument("--method", required=True, choices=METHODS)
     parser.add_argument("--init-checkpoint", default=None)
+    parser.add_argument("--tag", default=None, help="suffix for the result run_id, e.g. v4_3layers_c2")
+    parser.add_argument(
+        "--missing-layer-init", choices=("error", "copy"), default="error",
+        help="what to do when mounting more layers than the warm-up checkpoint holds: refuse, or "
+             "initialise the extra layers from --missing-layer-init-from (checkpoint stays read-only)",
+    )
+    parser.add_argument("--missing-layer-init-from", type=int, default=12)
     parser.add_argument("--n-facts", type=int, default=8)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--log-every", type=int, default=20)
@@ -118,7 +125,11 @@ def main() -> int:
     if not args.dry_run:
         ckpt = Path(args.init_checkpoint or ROOT / "checkpoints" / f"{cfg.run_id}_warmup.pt")
         assert ckpt.exists(), f"{ckpt} not found -- run scripts/mount_and_warmup.py first"
-        load_memory_state_dict(mounted, torch.load(ckpt, map_location=device)["memory"])
+        load_memory_state_dict(
+            mounted,
+            torch.load(ckpt, map_location=device)["memory"],
+            copy_missing_from=args.missing_layer_init_from if args.missing_layer_init == "copy" else None,
+        )
 
     if args.live_basis:
         # A freshly mounted branch has w_up = 0, so every frozen expert outputs exactly 0 and no
@@ -307,6 +318,19 @@ def main() -> int:
         for a, f in zip(perm_f1["samples"], facts):
             print(f"[overfit:permute]   gold={f['answers'][0]!a}  permuted={a['raw']!a}")
 
+    # per-layer chain diagnostics: do the C steps differ within a layer at all?
+    chain_diag = None
+    if args.method == "recombo_chain":
+        chain_diag = {idx: w.memory.program_table.chain_diagnostics() for idx, w in mounted.items()}
+        for idx, diag in chain_diag.items():
+            for d in diag:
+                print(
+                    f"[overfit:recombo] layer {idx} entry {d['entry']}: step-to-step selected-expert "
+                    f"overlap {[round(x, 2) for x in d['selected_overlap_jaccard']]}, "
+                    f"mean |w_t - w_0| {[f'{x:.4f}' for x in d['mean_abs_weight_gap_vs_step0']]}"
+                    + ("  <- steps are identical, the order cannot matter" if d["steps_degenerate"] else "")
+                )
+
     stats = program_stats(mounted) if args.method == "recombo_chain" else None
     if stats:
         for st in stats:
@@ -321,7 +345,7 @@ def main() -> int:
     write_result(
         {
             "stage": "overfit_probe",
-            "run_id": f"{cfg.run_id}_overfit_{args.method}",
+            "run_id": f"{cfg.run_id}_overfit_{args.method}" + (f"_{args.tag}" if args.tag else ""),
             "method": args.method,
             "dry_run": args.dry_run,
             "n_facts": len(facts),
@@ -339,6 +363,8 @@ def main() -> int:
             "trained_open": trained_open,
             "programs_registered": registered,
             "program_stats": stats,
+            "chain_diagnostics": chain_diag,
+            "mount_layer_indices": cfg.mount_layer_indices,
             "order_permutation": permuted,
             "config": cfg.to_dict(),
         },
