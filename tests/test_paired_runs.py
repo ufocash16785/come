@@ -27,3 +27,24 @@ def test_paired_difference_and_run_selection(tmp_path):
     out = pr.compare(pr.pick(runs, "adam_a"), pr.pick(runs, "adam_b"))
     assert abs(out["NQ"]["mean"] - 2.0) < 1e-9 and out["NQ"]["lo"] == out["NQ"]["hi"] == 2.0
     assert out["probe"]["mean"] == 0.0
+
+
+def test_clean_probe_drops_the_twin_questions(tmp_path):
+    from data import FILES, make_dryrun_protocol, read_jsonl, write_jsonl
+
+    spec2 = importlib.util.spec_from_file_location("clean_probe", ROOT / "scripts" / "clean_probe.py")
+    cp = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(cp)
+
+    make_dryrun_protocol(tmp_path, seed=1)
+    new = read_jsonl(tmp_path / FILES["triviaqa_new"])
+    probe = read_jsonl(tmp_path / FILES["triviaqa_probe"])
+    probe[2]["question"] = new[0]["question"]
+    write_jsonl(tmp_path / FILES["triviaqa_probe"], probe)
+    twins = cp.twin_indices(tmp_path)
+    assert twins == [2]
+    before = [0.0] * len(probe)
+    after = [0.0] * len(probe)
+    after[2] = 50.0  # only the twin question improved
+    r = cp.split_change(before, after, twins)
+    assert r["all"]["mean"] > 0 and r["clean"]["mean"] == 0.0 and r["twin_mean"] == 50.0
