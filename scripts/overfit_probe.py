@@ -241,12 +241,8 @@ def main() -> int:
             )
 
     tables = [w.memory.program_table for w in mounted.values() if w.memory.program_table is not None]
-    trained_open = None
-    if args.method == "recombo_chain" and train_gate != "strict":
-        with torch.no_grad():
-            trained_open = {"f1": f1_now()["f1"], "loss_eval_ctx": fact_loss(model, in_eval_ctx).item()}
-    set_program_gate(mounted, "strict")  # everything below is the deployed rule
-
+    # (a) read everything under the gate the chain was actually trained with; switching to the
+    # strict tau gate first would measure the untouched baseline on this data (nothing fires)
     after = f1_now()
     ctrl_after = f1_of(control)
     paired = {
@@ -260,6 +256,7 @@ def main() -> int:
     paired["fact_specific_gain"] = (
         paired["trained_gain_ci"]["mean"] - paired["control_gain_ci"]["mean"]
     )
+    print(f"[overfit:paired] gate={train_gate} (the mode the chain was trained with)")
     print(
         f"[overfit:paired] trained facts F1 {before['f1']:.1f} -> {after['f1']:.1f}: gain "
         f"{paired['trained_gain_ci']['mean']:+.2f} "
@@ -273,17 +270,20 @@ def main() -> int:
         f"over {paired['control_gain_ci']['n']} questions"
     )
     print(f"[overfit:paired] fact-specific gain (trained - control): {paired['fact_specific_gain']:+.2f}")
-    print(
-        f"[overfit] F1 on the {len(facts)} trained facts: {before['f1']:.1f} -> {after['f1']:.1f} "
-        f"(strict tau gate; the in-training readout below uses gate={train_gate})"
-    )
-    if trained_open is not None:
-        print(
-            f"[overfit] same chain with the gate left open: F1={trained_open['f1']:.1f} "
-            f"loss(eval ctx)={trained_open['loss_eval_ctx']:.3f} (strict {after['f1']:.1f})"
-        )
     for b, a, f in zip(before["samples"], after["samples"], facts):
         print(f"[overfit]   gold={f['answers'][0]!a}  before={b['raw']!a}  after={a['raw']!a}  ids={a['ids']}")
+
+    after_strict = None
+    if args.method == "recombo_chain":
+        set_program_gate(mounted, "strict")  # the deployed rule: below tau the table is invisible
+        after_strict = f1_now()
+        with torch.no_grad():
+            loss_strict = fact_loss(model, in_eval_ctx).item()
+        print(
+            f"[overfit] deployed rule (strict tau={cfg.program_routing_threshold}): F1 "
+            f"{before['f1']:.1f} -> {after_strict['f1']:.1f}, loss(eval ctx)={loss_strict:.3f} "
+            f"(trained-gate reading above: F1 {after['f1']:.1f})"
+        )
 
     # ---------- v4 Test 2: order causality ----------
     permuted = None
@@ -389,7 +389,8 @@ def main() -> int:
             "samples_after": after["samples"],
             "live_basis": bool(args.live_basis),
             "train_gate": train_gate if args.method == "recombo_chain" else None,
-            "trained_open": trained_open,
+            "trained_gate_f1": after["f1"] if args.method == "recombo_chain" else None,
+            "strict_gate_f1": after_strict["f1"] if after_strict else None,
             "programs_registered": registered,
             "program_stats": stats,
             "chain_diagnostics": chain_diag,
