@@ -189,6 +189,28 @@ def make_fact_batch(
     return {"input_ids": ids.to(device), "attention_mask": mask.to(device), "labels": labels.to(device)}
 
 
+def replay_backward(model, mounted, stream_iter, n_batches: int, weight: float, device) -> int:
+    """Plan B replay: accumulate the gradient of `weight` x the mean next-token loss over `n_batches`
+    background batches (a separate backward per batch, so only one graph is alive at a time).
+    The write-position masks of the fact batch do not fit the background batches' shape, so they are
+    lifted for the duration and restored. Returns the number of tokens processed."""
+    from evaluate import lm_loss
+
+    saved = {idx: (w.grad_mask, w.read_mask) for idx, w in mounted.items()}
+    for w in mounted.values():
+        w.grad_mask = w.read_mask = None
+    tokens = 0
+    try:
+        for _ in range(n_batches):
+            ids = next(stream_iter).to(device)
+            (weight * lm_loss(model, ids) / n_batches).backward()
+            tokens += ids.numel()
+    finally:
+        for idx, w in mounted.items():
+            w.grad_mask, w.read_mask = saved[idx]
+    return tokens
+
+
 def fact_loss(model, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
     logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits.float()
     return F.cross_entropy(

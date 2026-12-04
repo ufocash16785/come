@@ -299,3 +299,29 @@ def test_collect_queries_can_leave_out_the_answer_tokens():
     n_answer = sum(len(encode_fact(tok, f, s)[0]) - encode_fact(tok, f, s)[1] for s in (None, shots) for f in qa)
     for idx in mounted:
         assert full[idx].shape[0] - slim[idx].shape[0] == n_answer
+
+
+def test_replay_backward_accumulates_gradient_and_restores_masks():
+    from backbone import load_backbone
+    from config import Config
+    from data import TokenStream
+    from parallel_mount import mount_memory
+    from continual import replay_backward
+
+    cfg = Config(bank_grid_sides=[16], query_dim=32, mount_layer_indices=[1, 2], seq_len=16).validate()
+    model, tok, device = load_backbone(cfg, dry_run=True)
+    mounted = mount_memory(model, cfg)
+    docs = [{"text": "alpha beta gamma delta " * 12} for _ in range(6)]
+    it = iter(TokenStream(docs, tok, 16, 2, cycle=True))
+    keep = torch.ones(3, 5, dtype=torch.bool)
+    for w in mounted.values():
+        w.grad_mask = keep
+        w.read_mask = keep.float()
+    params = [p for p in model.parameters() if p.requires_grad]
+    for p in params:
+        p.grad = None
+    n = replay_backward(model, mounted, it, 2, 0.5, device)
+    assert n == 2 * 2 * 16
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in params)
+    for w in mounted.values():
+        assert w.grad_mask is keep and torch.equal(w.read_mask, keep.float())

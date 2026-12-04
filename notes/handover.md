@@ -732,7 +732,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 
 **指令（按順序；full 那支必須重現舊 run：branch 增益 +17.53、full FT 增益 +16.52，否則先停）**
 ```
-git pull; ./run.sh -m pytest -q tests            # 應為 85 passed
+git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
 # 分支（K5a 的設定）
 ./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
   --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
@@ -796,6 +796,47 @@ git pull; ./run.sh -m pytest -q tests            # 應為 85 passed
 
 **到這裡為止的整體狀態（誠實版）**：在同增益（約 +17）下，分支與 full FT 5e-7 在問答遺忘、撤銷性上打平，GSM8K NLL 較差，delta 較小。沒有找到分支獨有的優勢；剩下沒測的是每批一個 Bank 的結構性隔離（階段 4 的 P1b）、`data_seed` 換批次、長／高衝突流。下一步由使用者決定（見回覆）。
 
+### 9.w Plan B：含重播的 full FT（新基線，2026-12-03，使用者要求；程式 86 passed，只做過 dry-run，尚未交給 4090）
+
+**為什麼要有它**：使用者把成功標準改成「新能力增加、舊能力不低於重訓、成本比重訓低」。業界真正的「重訓」是**新舊資料混合的繼續預訓練（含重播）**：新知識進來時混入舊資料，用配比控制遺忘，成本隨 token 數增加。我們到目前為止的 full FT 只吃新事實、沒有重播，所以少了這一條基線。
+**限制（使用者的決定）**：沒有能力重播 Qwen2.5-0.5B 的原始訓練資料（不公開）。所以重播用**代理語料**：協定裡的 `background_train`（DCLM 網頁文字，2 萬篇）。代理語料不是原模型的分佈，**保護力只會低於真重播**；Plan B 因此是「可行的重播」，不是「理想的重播」。報告必須這樣標。沒有原始資料時另一條路是對原模型做 logit 蒸餾當錨點（不需要資料，但需要對原模型多做一次前向），**本計畫不做**，記在這裡備查。
+
+**程式**：`--override replay_batches_per_step=N`（預設 0，所有舊 run 不受影響）：每個最佳化步，在事實損失之外加 N 個背景語料的 next-token 損失（`replay_weight`=1.0、`replay_batch_size`=8、長度 `seq_len`=512，語料循環使用），每個批次各自 backward，所以同時只存一張計算圖；寫入位置遮罩在重播的前向中暫時解除。不支援 sparse 系列方法。
+**成本計帳（所有 run 現在都會記，新增 `cost` 欄）**：`fact_tokens`、`replay_tokens`、`optimizer_steps`、`train_seconds`（只算寫入步，不含評測）、`peak_cuda_mem_gb`（只算寫入步）。另外要攤提的一次性成本：分支暖身 3000 步 × 16 × 512 ≈ 2460 萬 token。交付大小：分支約 1.17 億參數（fp32 約 470 MB），full FT 差分約 4.94 億（約 2 GB）。
+
+**指令（原協定 `data/`，這樣才能與既有 run 配對；順序建議在 `data_s2` 回報之後）**
+```
+git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
+# 0. 成本重測（結果必須與原 run 逐位相同，否則先停；同時是確定性檢查）
+./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
+  --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
+  --override write_fewshot=true --override write_shots_mix=true --override write_positions=qa --tag km_qa_lr15_c
+./run.sh scripts/continual_update.py --method backbone_ft --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
+  --override update_lr_backbone_ft=5.0e-7 --override update_steps_per_batch=4 --override write_fewshot=true --override write_shots_mix=true --tag ft_pure_5e7_c
+# 1. 同 lr 加重播
+（同 ft_pure_5e7_c，另加 --override replay_batches_per_step=1，--tag ft_pure_5e7_rp1）
+# 2. 找出「full FT 開始忘」的區間，再看重播有沒有用
+（同 ft_pure_5e7_c，lr 改 5.0e-6，--tag ft_pure_5e6）
+（同上，另加 --override replay_batches_per_step=1，--tag ft_pure_5e6_rp1）
+./run.sh scripts/paired_runs.py --a qwen05b_base_backbone_ft_ft_pure_5e7_c --b qwen05b_base_backbone_ft_ft_pure_5e7_rp1
+./run.sh scripts/paired_runs.py --a qwen05b_base_backbone_ft_ft_pure_5e6 --b qwen05b_base_backbone_ft_ft_pure_5e6_rp1
+```
+估計：0 約 40 分鐘、1–2 各約 30–50 分鐘（重播每步多處理 4096 token）。**GPU 上不要同時有別的程序、留足顯存餘裕**（K6 曾因 VRAM 超額使用而變慢，工時不可比）。回報：各 run 的最終行與 `cost` 欄、兩個配對的輸出、`peak_cuda_mem_gb`。
+
+**判讀（事先訂定；記憶體與工時只在 GPU 閒置、同一台機器上比）**
+
+| 觀察 | 結論 |
+|---|---|
+| 步驟 0 與原 run 增益、NQ、probe、NLL 不逐位相同 | 管線有問題，先停 |
+| `ft_pure_5e7_rp1` 對 `_c` 的增益差在 ±3 內，NQ、probe 配對 CI 跨 0 | 低 lr 下重播無害但也沒有可偵測的好處（沒有遺忘可保護），成本多 `replay_tokens` |
+| 上式 NLL 低 ≥ 0.005 | 重播改善了背景能力（代理語料是 LM 文字，這是預期的副作用，不代表保護了 QA 能力） |
+| `ft_pure_5e6` 的 NQ 或 probe 變化 CI 全在 0 以下 | 找到 full FT 會忘的區間；`_rp1` 對它的配對 CI 全在 0 以上＝代理重播有保護力 |
+| `ft_pure_5e6` 沒有可偵測的遺忘 | 可達到的 lr 範圍內 full FT 都不忘，**這個協定無法比較重播**；要比需要更長／更衝突的事實流（Plan C，協定增補） |
+| `_rp1` 的增益比 `ft_pure_5e6` 低 5 以上 | 重播以學習量換保護，成本帳要同時列兩者 |
+| 成本表 | 把 K5a、`ft_pure_5e7_c`、`_rp1`（以及有遺忘區間時的 `_5e6` 兩支）並列：寫入 token、重播 token、工時、峰值顯存、可訓練參數、交付大小、暖身攤提。**不事先訂「分支要比 X 倍便宜才算贏」，由使用者看表決定** |
+
+**不做**：不調 `replay_weight`、不改重播批次數、不加其他 lr、不重做暖身；不測「分支加重播」（分支骨幹凍結，目前沒有要保護的東西）。
+
 ### 9.z 換一批事實（第二個協定實例 `data_s2`，2026-12-03；使用者同意；程式 85 passed，真實下載路徑只做過 dry-run）
 
 **問的問題**：「分支與 full FT 在同增益下問答遺忘打平、撤銷性兩邊都成立、NLL 分支較差」是不是這一批事實的特性？**不是重新調參**：兩個方法的設定凍結成先前的值，只換資料。
@@ -808,7 +849,7 @@ git pull; ./run.sh -m pytest -q tests            # 應為 85 passed
 
 **指令（按順序）**
 ```
-git pull; ./run.sh -m pytest -q tests            # 應為 85 passed
+git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
 ./run.sh scripts/prepare_data.py --data-dir data_s2 --data-seed 20261202 --reuse-background-from data --exclude-from data
 ./run.sh scripts/make_kmeans_branch.py --override data_dir=data_s2 --override run_id=qwen05b_s2 --init-checkpoint checkpoints/qwen05b_base_warmup.pt
 # 分支（K5a 的設定，一個字都不改）

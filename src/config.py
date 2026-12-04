@@ -98,6 +98,12 @@ class Config:
     # addresses of already-written facts drift); "values": only w_up / w_down
     memory_adam_scope: str = "all"
     update_lr_backbone_ft: float = 1e-6
+    # Plan B (handover 9.w): replay. Every optimisation step of the write adds this many background
+    # language-modelling batches (proxy for the pre-training data, which we do not have), weighted by
+    # replay_weight, to the fact loss. 0 = no replay (every earlier run).
+    replay_batches_per_step: int = 0
+    replay_weight: float = 1.0
+    replay_batch_size: int = 8
     lora_rank: int = 16
     lora_alpha: float = 32.0
     lora_targets: List[str] = field(default_factory=lambda: ["q_proj", "v_proj"])
@@ -188,6 +194,7 @@ class Config:
         assert len(self.bank_grid_sides) <= self.max_banks
         assert self.grown_bank_top_k is None or self.grown_bank_top_k >= 1
         assert self.memory_adam_scope in {"all", "values"}
+        assert self.replay_batches_per_step >= 0 and self.replay_weight >= 0 and self.replay_batch_size >= 1
         assert self.sparse_df_source in {"background", "stream"}
         assert self.write_positions in {"all", "qa", "qa_gated"}
         assert not self.write_shots_mix or self.write_fewshot, "write_shots_mix requires write_fewshot=true"

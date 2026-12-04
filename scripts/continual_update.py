@@ -7,7 +7,8 @@ into the warmed-up model with one update method, and track learning
     python scripts/continual_update.py --method lora
     python scripts/continual_update.py --method sparse_memory
 
-One pass over the stream, no replay. The backbone is always loaded in
+One pass over the stream, no replay unless `replay_batches_per_step > 0` (Plan B: background
+language-modelling batches are added to every optimisation step). The backbone is always loaded in
 float32 here so full_ft / lora do not lose small updates to bf16 rounding;
 the "before" numbers are re-measured in this script under the same dtype.
 """
@@ -39,6 +40,7 @@ from continual import (
     make_fact_batch,
     mask_slot_gradients,
     mixed_shots,
+    replay_backward,
     make_silence_hook,
     role_batch,
     setup_method,
@@ -192,6 +194,12 @@ def main() -> int:
     fact_edges = segment_edges(len(facts), cfg.fact_batch_size)
     if args.revoke_segment is not None:
         assert fact_edges[args.revoke_segment] < fact_edges[args.revoke_segment + 1], "empty segment"
+    assert not (cfg.replay_batches_per_step and args.method in SPARSE_METHODS), "replay is not defined for the sparse methods"
+    replay_iter = None
+    if cfg.replay_batches_per_step:
+        replay_iter = iter(TokenStream(protocol["background_train"], tok, cfg.seq_len, cfg.replay_batch_size, cycle=True))
+        print(f"[stage3:{args.method}] replay: {cfg.replay_batches_per_step} background batch(es) of {cfg.replay_batch_size}x{cfg.seq_len} per step, weight {cfg.replay_weight}")
+    cost = {"fact_tokens": 0, "replay_tokens": 0, "optimizer_steps": 0, "train_seconds": 0.0, "peak_cuda_mem_gb": None}
     snap_a = snap_b = None
     touched = {idx: torch.zeros(w.memory.total_experts, dtype=torch.bool) for idx, w in mounted.items()}
     curve, next_eval, t0 = [], cfg.eval_every_facts, time.time()
@@ -306,6 +314,10 @@ def main() -> int:
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}
         loss_val = float("nan")
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+        t_batch = time.perf_counter()
         for step in range(cfg.update_steps_per_batch):
             opt.zero_grad(set_to_none=True)
             loss = fact_loss(model, batch)
@@ -320,12 +332,23 @@ def main() -> int:
             loss.backward()
             loss_val = loss.item()
             assert math.isfinite(loss_val), f"non-finite loss at fact {start}"
+            cost["fact_tokens"] += int(batch["attention_mask"].sum())
+            cost["optimizer_steps"] += 1
+            if replay_iter is not None:
+                cost["replay_tokens"] += replay_backward(
+                    model, mounted, replay_iter, cfg.replay_batches_per_step, cfg.replay_weight, device
+                )
             if args.method in SPARSE_METHODS:
                 for idx, w in mounted.items():
                     mask_slot_gradients(w, slots[idx])
             else:
                 torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
             opt.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+            peak = torch.cuda.max_memory_allocated() / 2**30
+            cost["peak_cuda_mem_gb"] = max(cost["peak_cuda_mem_gb"] or 0.0, round(peak, 2))
+        cost["train_seconds"] += time.perf_counter() - t_batch
         for w in mounted.values():
             w.grad_mask = None  # evaluation and the next batch start unmasked
             w.read_mask = None
@@ -357,6 +380,7 @@ def main() -> int:
             "backbone": cfg.backbone_name,
             "dry_run": args.dry_run,
             "trainable_params": n_trainable,
+            "cost": {**cost, "train_seconds": round(cost["train_seconds"], 1)},
             "before": before,
             "before_subset": before_sub if sub is not None else None,
             "final": {k: v for k, v in fin.items() if k != "metrics"},
