@@ -299,13 +299,17 @@ class ChainProgramTable(nn.Module):
         flat_x = x.reshape(-1, d)
         sim = self.similarity(q_addr.reshape(-1, q_addr.shape[-1]))  # [n, M]
         s_max, sel = sim.max(dim=-1)
-        hit = s_max >= self.tau
-        if not bool(hit.any()):
-            self.last = {"s_max": s_max.detach(), "hit_frac": 0.0, "programs_used": 0}
-            return zero
-        gate = torch.sigmoid(self.kappa * (s_max - self.tau))
         if self.gate_mode == "open":
-            gate = torch.ones_like(gate)
+            # writing only: every position reads its nearest entry at full strength, so a
+            # threshold the data cannot clear cannot starve the chain of gradient
+            hit = torch.ones_like(s_max, dtype=torch.bool)
+            gate = torch.ones_like(s_max)
+        else:
+            hit = s_max >= self.tau
+            if not bool(hit.any()):
+                self.last = {"s_max": s_max.detach(), "hit_frac": 0.0, "programs_used": 0}
+                return zero
+            gate = torch.sigmoid(self.kappa * (s_max - self.tau))
         out = torch.zeros_like(flat_x)
         used = 0
         for m in torch.unique(sel[hit]).tolist():

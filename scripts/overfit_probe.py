@@ -179,7 +179,12 @@ def main() -> int:
             f" freeze={cfg.freeze_micro_experts} granularity={cfg.program_granularity} gate={train_gate}"
         )
     n_trainable = sum(p.numel() for p in params)
-    size = f"{n_trainable / 1e6:.2f}M" if n_trainable >= 1e6 else f"{n_trainable / 1e3:.1f}K"
+    if n_trainable >= 1e6:
+        size = f"{n_trainable / 1e6:.2f}M"
+    elif n_trainable >= 1e3:
+        size = f"{n_trainable / 1e3:.1f}K"
+    else:
+        size = str(n_trainable)
     print(
         f"[overfit:{args.method}{scope}] {len(facts)} facts, {args.steps} steps, "
         f"trainable={size}{extra}"
@@ -193,6 +198,16 @@ def main() -> int:
     for step in range(1, args.steps + 1):
         opt.zero_grad(set_to_none=True)
         loss = fact_loss(model, write_batch)
+        if not loss.requires_grad:
+            # nothing trainable reached the graph: for recombo_chain that means no position
+            # cleared the similarity gate, so the programs were never applied
+            print(
+                "[overfit] the loss carries no gradient: no trainable parameter reached the graph. "
+                "For recombo_chain this is what a gate that never fires looks like -- check the "
+                "write-time s_max above against program_routing_threshold (scripts/program_gate_report.py "
+                "measures which tau the data supports). Stopping instead of reporting a no-op as a result."
+            )
+            break
         loss.backward()
         if args.method != "sparse_memory":
             torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
@@ -218,7 +233,10 @@ def main() -> int:
     set_program_gate(mounted, "strict")  # everything below is the deployed rule
 
     after = f1_now()
-    print(f"[overfit] F1 on the {len(facts)} trained facts: {before['f1']:.1f} -> {after['f1']:.1f} (strict gate)")
+    print(
+        f"[overfit] F1 on the {len(facts)} trained facts: {before['f1']:.1f} -> {after['f1']:.1f} "
+        f"(strict tau gate; the in-training readout below uses gate={train_gate})"
+    )
     if trained_open is not None:
         print(
             f"[overfit] same chain with the gate left open: F1={trained_open['f1']:.1f} "
@@ -230,6 +248,7 @@ def main() -> int:
     # ---------- v4 Test 2: order causality ----------
     permuted = None
     if args.method == "recombo_chain" and args.order_permutation != "none":
+        set_program_gate(mounted, train_gate)  # measure the chain the way it was trained
         with torch.no_grad():
             loss_before_perm = fact_loss(model, in_eval_ctx).item()
             # what the programs are worth at all, to weigh the order effect against it
@@ -244,6 +263,12 @@ def main() -> int:
             loss_after_perm = fact_loss(model, in_eval_ctx).item()
         for t, perm in zip(tables, applied):
             t.restore_order(perm)
+        with torch.no_grad():
+            restored = fact_loss(model, in_eval_ctx).item()  # same gate: only the order was undone
+        assert abs(restored - loss_before_perm) < 1e-6, (
+            f"restore_order did not undo the permutation ({restored} vs {loss_before_perm})"
+        )
+        set_program_gate(mounted, "strict")  # the deployed rule from here on
         order_effect = abs(loss_after_perm - loss_before_perm)
         program_effect = abs(loss_no_program - loss_before_perm)
         permuted = {
@@ -263,7 +288,7 @@ def main() -> int:
         print(
             f"[overfit:permute:{args.order_permutation}] F1 {after['f1']:.1f} -> {perm_f1['f1']:.1f}   "
             f"loss(eval ctx) {loss_before_perm:.5f} -> {loss_after_perm:.5f}   "
-            f"(same experts, same step weights, step order permuted)"
+            f"(same experts, same step weights, step order permuted; gate={train_gate})"
         )
         print(
             f"[overfit:permute:{args.order_permutation}] order effect {order_effect:.3e} vs the programs' "
@@ -281,12 +306,6 @@ def main() -> int:
                 )
         for a, f in zip(perm_f1["samples"], facts):
             print(f"[overfit:permute]   gold={f['answers'][0]!a}  permuted={a['raw']!a}")
-        # the restored chain must read exactly like the un-permuted one
-        with torch.no_grad():
-            restored = fact_loss(model, in_eval_ctx).item()
-        assert abs(restored - loss_before_perm) < 1e-6, (
-            f"restore_order did not undo the permutation ({restored} vs {loss_before_perm})"
-        )
 
     stats = program_stats(mounted) if args.method == "recombo_chain" else None
     if stats:

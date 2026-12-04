@@ -169,6 +169,25 @@ def test_a_random_address_never_fires_at_tau_099():
 
 # ---------- 4. revocation is deletion ----------
 
+def test_open_gate_fires_below_tau_so_the_write_cannot_be_starved():
+    """gate_mode="open" (writing only) must fire where strict mode would not: on real data
+    every write position sits below the spec's tau, and a write with no gradient is no test."""
+    layer = _layer(program_routing_threshold=0.99, program_candidate_pool=2, k_per_step=1)
+    layer.eval()
+    x, _ = _inputs()
+    with torch.no_grad():
+        reference = layer.forward_delta(x)
+    torch.manual_seed(1234)
+    table = layer.program_table
+    table.add_program(address=torch.randn(32), slot_ids=_pair_pool(), segment_id=0)
+    with torch.no_grad():
+        assert torch.equal(layer.forward_delta(x), reference)  # strict: below tau, invisible
+    table.gate_mode = "open"
+    out = layer.forward_delta(x)
+    assert not torch.equal(out, reference), "the open gate still fired nothing"
+    assert torch.count_nonzero(out - reference) > 0
+
+
 def test_remove_program_restores_the_never_written_output():
     layer = _layer(program_routing_threshold=0.5, program_candidate_pool=2, k_per_step=1)
     layer.eval()  # frozen BatchNorm statistics: the basis cannot drift between the two reads
