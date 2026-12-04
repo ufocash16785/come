@@ -320,6 +320,7 @@ def main() -> int:
                     )
         return point
 
+    selection_cache = {}  # edit_selection_scope="per_segment"
     for start in range(0, len(facts), cfg.fact_batch_size):
         seg = segment_of(start, fact_edges)
         if args.revoke_segment is not None and args.method != "recombo_chain":
@@ -376,9 +377,19 @@ def main() -> int:
                     tfidf_sel[idx] = tfidf_top_slots(
                         counts, df[idx], n_bg, cfg.sparse_top_t, positive_only=False
                     )
-            edit_sel = select_edit_atoms(
-                model, mounted, cfg, batch, roles=roles, edited_ids=edited, slots=tfidf_sel
-            )
+            if cfg.edit_selection_scope == "per_segment" and seg in selection_cache:
+                edit_sel = selection_cache[seg]  # one selection per quarter, reused by its batches
+                if cfg.journal_mode == "nonzero_rows":
+                    edit_snap = {
+                        idx: journals[idx].snapshot(mounted[idx].memory, edit_sel[idx])
+                        for idx in edit_sel
+                    }
+            else:
+                edit_sel = select_edit_atoms(
+                    model, mounted, cfg, batch, roles=roles, edited_ids=edited, slots=tfidf_sel
+                )
+                if cfg.edit_selection_scope == "per_segment":
+                    selection_cache[seg] = edit_sel
             if cfg.journal_mode == "nonzero_rows":
                 edit_snap = {idx: journals[idx].snapshot(mounted[idx].memory, edit_sel[idx]) for idx in edit_sel}
             if start % (cfg.fact_batch_size * 50) == 0:
@@ -433,7 +444,12 @@ def main() -> int:
                 edit = journals[idx].commit(seg, w.memory, edit_snap[idx],
                                             n_facts=len(fact_chunk),
                                             n_positions=int(batch["attention_mask"].sum()))
-                cost["edit_atoms"] = cost.get("edit_atoms", 0) + edit.n_atoms
+                # `commit` returns the segment's merged record, so summing n_atoms here
+                # would count the whole segment again on every batch. Selected volume and
+                # stored volume are reported separately after the loop instead.
+                cost["edit_selected"] = cost.get("edit_selected", 0) + sum(
+                    int(v.numel()) for v in edit_sel.values()
+                )
                 cost["edit_bytes"] = cost.get("edit_bytes", 0) + sum(
                     int(r["down"].numel() + r["up"].numel()) * 4 for r in edit.rows
                 )
@@ -488,6 +504,20 @@ def main() -> int:
             "config": cfg.to_dict(),
             "segments": {"edges": fact_edges, "skip": args.skip_segment, "revoke": args.revoke_segment, **extra},
         }
+
+    if args.method in EDIT_METHODS:
+        # Report what the journal actually stores (deduped rows), separately from the
+        # per-batch selection volume: `commit` returns the merged segment record, so summing
+        # its n_atoms per batch would count the whole segment again every time.
+        stored = {str(idx): j.cost_bytes() for idx, j in journals.items()}
+        cost["edit_journal"] = stored
+        cost["edit_journal_atoms"] = sum(v["atoms"] for v in stored.values())
+        cost["edit_journal_bytes"] = sum(v["bytes"] for v in stored.values())
+        print(
+            f"[stage3:{args.method}] journal stores {cost['edit_journal_atoms']} atom rows "
+            f"({cost['edit_journal_bytes'] / 1e6:.1f} MB) vs {cost.get('edit_selected', 0)} selected "
+            f"row-updates over the stream"
+        )
 
     path = write_result(result(run_id, final, curve, {}), args.dry_run)
     print(f"[stage3] wrote {path}")

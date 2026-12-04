@@ -256,3 +256,30 @@ def test_two_commits_in_the_same_segment_restore_the_earliest_rows():
     for key in ("banks.0.w_down.weight", "banks.0.w_up.weight"):
         assert torch.equal(after[key], before[key]), key
     assert info["exact"] is True
+
+
+def test_nonzero_weight_decay_would_break_the_journal():
+    """AdamW's decoupled decay touches rows with zero gradient, so it must stay 0.
+
+    This is the invariant the sparse_edit optimizer relies on (`weight_decay=0.0`): a journal
+    that only stores the selected rows can restore the layer only if nothing else moved.
+    """
+    cfg = _cfg()
+    model, tok, device, mounted = _model(cfg)
+    batch = _batch(device)
+    mem = mounted[1].memory
+    before = mem.state_dict()["banks.0.w_down.weight"].detach().clone()
+
+    params = [emb.weight for bank in mem.banks for emb in (bank.w_up, bank.w_down)]
+    opt = torch.optim.AdamW(params, lr=1e-2, weight_decay=0.5)  # deliberately wrong
+    opt.zero_grad()
+    loss = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits.float().pow(2).mean()
+    loss.backward()
+    keep = torch.tensor([0, 1, 2], device=device)
+    mask_slot_gradients(mounted[1], keep)
+    opt.step()
+
+    after = mem.state_dict()["banks.0.w_down.weight"]
+    ids = torch.arange(after.shape[0], device=device)
+    outside = ids[~torch.isin(ids, keep)]
+    assert not torch.equal(after[outside], before[outside]), "decoupled decay moved unselected rows"

@@ -115,7 +115,8 @@ class Config:
     # --- v5-A: sparse atom edits (spec/come_v5_spec.md §2, §6) ---
     # atoms a segment may edit, chosen by how strongly the write positions fire them
     edit_top_atoms: int = 2000
-    edit_select_rule: str = "activation"  # activation | count
+    edit_select_rule: str = "activation"
+    edit_selection_scope: str = "per_batch"  # per_batch (8 facts) or per_segment (a quarter)  # activation | count
     # keep each expert row owned by one segment: that is what makes revocation exact
     edit_exclude_previous: bool = True
     journal_mode: str = "nonzero_rows"  # nonzero_rows | none
@@ -284,6 +285,7 @@ class Config:
         assert self.program_gate_mode in {"strict", "open"}
         assert self.update_lr_program > 0 and self.update_lr_experts > 0
         assert self.edit_select_rule in {"activation", "count", "tfidf"}
+        assert self.edit_selection_scope in {"per_batch", "per_segment"}
         assert self.journal_mode in {"nonzero_rows", "none"}
         assert self.revoke_mode in {"journal", "weight_delta"}
         assert self.edit_top_atoms >= 1  # clamped to the pool size at use time
