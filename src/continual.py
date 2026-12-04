@@ -25,7 +25,13 @@ from data import build_qa_prompt
 from parallel_mount import ParallelMemoryFFN, decoder_layers
 from program_table import candidate_pool_from_scores
 
-UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft", "sparse_adam", "recombo_chain")
+UPDATE_METHODS = (
+    "full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft", "sparse_adam",
+    "recombo_chain", "sparse_edit",
+)
+# sparse_edit (spec/come_v5_spec.md §2): write by editing only the expert rows the segment
+# actually fires, keep a per-segment journal of their pre-write values, revoke by restoring.
+EDIT_METHODS = ("sparse_edit",)
 SPARSE_METHODS = ("sparse_memory", "sparse_adam")
 # recombo_chain (spec/come_v4_recombination_spec.md §2) is the v4 write: the micro-expert
 # basis stays frozen and the write only learns an ordered chain over frozen experts, stored as
@@ -421,6 +427,26 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
                 f"[stage3] recombo_chain contrast arm: {len(program)} program tensors at lr "
                 f"{cfg.update_lr_program}, {len(atoms)} atom tensors at lr {cfg.update_lr_experts}"
             )
+    elif method == "sparse_edit":
+        # every expert row is *eligible*, but only the selected ones may move: the caller
+        # masks the gradients each step (mask_slot_gradients), so the journal stays exact
+        params = []
+        for w in mounted.values():
+            for bank in w.memory.banks:
+                for emb in (bank.w_up, bank.w_down):
+                    emb.weight.requires_grad_(True)
+                    params.append(emb.weight)
+        opt = torch.optim.AdamW(params, lr=cfg.update_lr_experts, weight_decay=0.0)
+    elif method == "sparse_edit":
+        # every expert row is *eligible*, but only the selected ones may move: the caller
+        # masks the gradients each step (mask_slot_gradients), which keeps the journal exact
+        params = []
+        for w in mounted.values():
+            for bank in w.memory.banks:
+                for emb in (bank.w_up, bank.w_down):
+                    emb.weight.requires_grad_(True)
+                    params.append(emb.weight)
+        opt = torch.optim.AdamW(params, lr=cfg.update_lr_experts, weight_decay=0.0)
     else:  # sparse_memory / sparse_adam: slot values only; keys, biases and query projections stay frozen
         params = []
         for w in mounted.values():
@@ -560,4 +586,66 @@ def program_stats(mounted: Dict[int, ParallelMemoryFFN]) -> List[dict]:
             if "gate" in last:
                 stats["last_gate_mean"] = float(last["gate"].float().mean())
         out.append(stats)
+    return out
+
+
+# ---------- v5-A: which atoms may a segment edit? ----------
+
+@torch.no_grad()
+def select_edit_atoms(
+    model,
+    mounted: Dict[int, ParallelMemoryFFN],
+    cfg: Config,
+    batch: Dict[str, torch.Tensor],
+    roles: Optional[torch.Tensor] = None,
+    edited_ids: Optional[Dict[int, torch.Tensor]] = None,
+) -> Dict[int, torch.Tensor]:
+    """Global expert ids a write may touch, per layer (spec/come_v5_spec.md §2.1 step 2).
+
+    Selected by how strongly the write positions actually fire each expert
+    (`count_share * mean sigma(u_j . x)`), not by similarity to an address -- v4 showed
+    a query-cosine address cannot separate written from unwritten text.
+
+    `edited_ids` (per layer) excludes rows an earlier segment already owns, so each row
+    belongs to exactly one segment and revocation is exact in any order.
+    """
+    for w in mounted.values():
+        w.capture_x = True
+    try:
+        model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+    finally:
+        for w in mounted.values():
+            w.capture_x = False
+
+    keep = batch["attention_mask"].bool().cpu()
+    if cfg.program_address_positions == "qa" and roles is not None:
+        keep = keep & write_position_mask(roles).squeeze(-1)
+
+    out: Dict[int, torch.Tensor] = {}
+    for idx, w in mounted.items():
+        mem = w.memory
+        x = w._last_x.detach()  # [B, T, d] float32
+        kp = keep.to(x.device)
+        if not bool(kp.any()):
+            out[idx] = torch.empty(0, dtype=torch.long, device=x.device)
+            continue
+        counts = batch_slot_counts(w, batch["attention_mask"]).to(x.device)  # non-pad positions
+        cand = counts.nonzero().squeeze(-1)
+        if cand.numel() and cfg.edit_exclude_previous and edited_ids and edited_ids.get(idx) is not None:
+            taken_ids = edited_ids[idx]
+            if taken_ids.numel():
+                taken = torch.zeros(mem.total_experts, dtype=torch.bool, device=cand.device)
+                taken[taken_ids.to(cand.device)] = True
+                cand = cand[~taken[cand]]
+        if cand.numel() == 0:
+            out[idx] = cand
+            continue
+        if cfg.edit_select_rule == "count":
+            score = counts[cand].float()
+        else:
+            rows = mem.gather_experts(cand)[0]  # w_down rows of the candidates [n_cand, d]
+            act = torch.sigmoid(rows @ x[kp].t())  # [n_cand, n_pos]
+            score = (counts[cand].float() / counts.sum().clamp(min=1)) * act.mean(dim=1)
+        take = min(cfg.edit_top_atoms, cand.numel())
+        out[idx] = cand[score.topk(take).indices].sort().values
     return out

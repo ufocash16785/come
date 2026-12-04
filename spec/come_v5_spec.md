@@ -141,4 +141,6 @@ v5-A 的機制與 v3 的 sparse memory 同源（同樣是稀疏值更新）。**
 
 可移除／降級：`src/program_table.py`（v5 不用；保留在 v4 分支供重排消融）、`program_*` 變數（僅 v5-C 使用）。
 
-新增：`src/edit_journal.py`（帳本：記錄、套用、撤銷、驗證殘留）、`scripts/edit_stream.py`（1,000 筆流 + 逐段撤銷 + 成本記帳）、`scripts/atom_criticality.py`（§5 的消融診斷）。
+新增：`src/edit_journal.py`（帳本：記錄、撤銷、殘留驗證，並拒絕跨層誤用）、`select_edit_atoms()`（在 `src/continual.py`）、`--method sparse_edit`（`scripts/continual_update.py` 內，直接沿用它的量測、curve、配對 CI、撤銷與 `runs.jsonl` 格式，所以不需要另寫 `edit_stream.py`）、`scripts/atom_criticality.py`（§5 的消融診斷，**未實作**）。
+
+**實作狀態（2026-12-04）**：`sparse_edit` 與帳本已完成，125 tests 通過，`--dry-run`（probe 與 stream，含逐段撤銷）全部 bit-exact；**尚未跑任何真實權重的實驗**。實作中抓到的第一個缺陷是「probe 撤銷時把每一層的帳本套到同一層的 memory」（comprehension 用到殘留的迴圈變數），症狀是 layer 2 的 w_down 被寫入 layer 1 的列、而 `revoke` 仍回報 exact=True——現在帳本會記住自己屬於哪一層並拒絕另一個 memory。

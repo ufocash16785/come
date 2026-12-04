@@ -112,6 +112,15 @@ class Config:
     use_step_encoding: bool = False
     program_max_entries: int = 512
 
+    # --- v5-A: sparse atom edits (spec/come_v5_spec.md §2, §6) ---
+    # atoms a segment may edit, chosen by how strongly the write positions fire them
+    edit_top_atoms: int = 2000
+    edit_select_rule: str = "activation"  # activation | count
+    # keep each expert row owned by one segment: that is what makes revocation exact
+    edit_exclude_previous: bool = True
+    journal_mode: str = "nonzero_rows"  # nonzero_rows | none
+    revoke_mode: str = "journal"  # journal | weight_delta (the v3 contrast arm)
+
     # --- fixed data protocol (spec §2) ---
     data_dir: str = "data"
     data_seed: int = 20261201
@@ -274,6 +283,13 @@ class Config:
         assert self.program_address_positions in PROGRAM_ADDRESS_POSITIONS
         assert self.program_gate_mode in {"strict", "open"}
         assert self.update_lr_program > 0 and self.update_lr_experts > 0
+        assert self.edit_select_rule in {"activation", "count"}
+        assert self.journal_mode in {"nonzero_rows", "none"}
+        assert self.revoke_mode in {"journal", "weight_delta"}
+        assert self.edit_top_atoms >= 1  # clamped to the pool size at use time
+        assert self.revoke_mode != "journal" or self.journal_mode == "nonzero_rows", (
+            "revocation by journal needs journal_mode=nonzero_rows"
+        )
         assert 0.0 < self.program_routing_threshold <= 1.0, "program_routing_threshold is a cosine threshold in (0, 1]"
         assert self.program_gate_sharpness > 0.0
         assert 1 <= self.program_max_entries

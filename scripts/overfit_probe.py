@@ -46,20 +46,24 @@ import torch
 
 from backbone import load_backbone
 from continual import (
+    EDIT_METHODS,
     fact_loss,
     make_fact_batch,
     program_stats,
     register_programs,
+    mask_slot_gradients,
+    select_edit_atoms,
     role_batch,
     set_program_gate,
     setup_method,
 )
 from data import build_qa_prompt
 from evaluate import eval_qa, paired_bootstrap_ci
+from edit_journal import EditJournal
 from parallel_mount import load_memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
-METHODS = ("full_ft", "lora", "memory_adam", "backbone_ft", "recombo_chain")
+METHODS = ("full_ft", "lora", "memory_adam", "backbone_ft", "recombo_chain", "sparse_edit")
 
 
 def eval_context_batch(tok, facts, fewshot, device):
@@ -98,6 +102,10 @@ def main() -> int:
         "--order-permutation", choices=("none", "reverse", "shuffle"), default="none",
         help="v4 Test 2: after training, permute the learned chain's step order (same experts, "
              "same step weights) and measure again -- the causal check that the order is what works",
+    )
+    parser.add_argument(
+        "--debug-revoke", action="store_true",
+        help="diff the full state dict before the write and after the revocation (which tensors moved?)",
     )
     parser.add_argument(
         "--live-basis", action="store_true",
@@ -181,6 +189,24 @@ def main() -> int:
             )
 
     params, opt = setup_method(model, mounted, cfg, args.method)
+    edit_sel = edit_snap = journals = None
+    ref_logits = None
+    if args.method in EDIT_METHODS:
+        edit_sel = select_edit_atoms(model, mounted, cfg, write_batch,
+                                     roles=role_batch(tok, facts, write_shots))
+        journals = {idx: EditJournal() for idx in mounted}
+        edit_snap = {idx: journals[idx].snapshot(mounted[idx].memory, edit_sel[idx]) for idx in edit_sel}
+        with torch.no_grad():
+            ref_logits = model(input_ids=write_batch["input_ids"],
+                               attention_mask=write_batch["attention_mask"]).logits.clone()
+        ref_state = (
+            {k: v.detach().clone() for k, v in model.state_dict().items()} if args.debug_revoke else None
+        )
+        print(
+            f"[overfit:sparse_edit] budget {cfg.edit_top_atoms}/segment, select={cfg.edit_select_rule}, "
+            f"lr={cfg.update_lr_experts}; atoms selected "
+            f"{ {str(k): int(v.numel()) for k, v in edit_sel.items()} }"
+        )
     atom_snapshot = None
     if args.method == "recombo_chain" and not cfg.freeze_micro_experts:
         # the atoms are trainable in this arm: keep a CPU copy so the report can say
@@ -238,7 +264,10 @@ def main() -> int:
             )
             break
         loss.backward()
-        if args.method != "sparse_memory":
+        if args.method in EDIT_METHODS:
+            for idx, w in mounted.items():
+                mask_slot_gradients(w, edit_sel[idx])
+        elif args.method != "sparse_memory":
             torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
         opt.step()
         if step % args.log_every == 0 or step == args.steps:
@@ -408,6 +437,42 @@ def main() -> int:
                 f"gate={st.get('last_gate_mean', float('nan')):.3f}"
             )
 
+    revocation = None
+    if args.method in EDIT_METHODS:
+        for idx, w in mounted.items():
+            journals[idx].commit(0, w.memory, edit_snap[idx], n_facts=len(facts),
+                                 n_positions=int(write_batch["attention_mask"].sum()))
+        cost = {str(idx): journals[idx].cost_bytes() for idx in journals}
+        info = {str(idx): journals[idx].revoke(mounted[idx].memory, 0) for idx in journals}
+        with torch.no_grad():
+            after_revoke = model(input_ids=write_batch["input_ids"],
+                                 attention_mask=write_batch["attention_mask"]).logits
+        byte_exact = bool(torch.equal(after_revoke, ref_logits))
+        if ref_state is not None:
+            drifted = [k for k, v in model.state_dict().items() if not torch.equal(ref_state[k], v)]
+            print(f"[overfit:sparse_edit] tensors differing after write+revoke: {len(drifted)}")
+            for k in drifted[:20]:
+                cur = model.state_dict()[k]
+                rows = (ref_state[k] != cur).any(dim=-1).nonzero().squeeze(-1) if cur.dim() == 2 else None
+                print(f"[overfit:sparse_edit]   {k}: max|d|={(ref_state[k] - cur).abs().max().item():.3e} "
+                      f"shape={tuple(cur.shape)} rows={None if rows is None else rows.numel()}")
+                if rows is not None:
+                    layer_idx = int(k.split(".")[2])
+                    sel = set(edit_sel[layer_idx].tolist())
+                    snap_ids = set()
+                    for row in edit_snap[layer_idx]:
+                        snap_ids |= set((row["local"] + row["offset"]).tolist())
+                    rl = rows.tolist()
+                    print(f"[overfit:sparse_edit]     drifted ids[:10]={rl[:10]} "
+                          f"in_selection={sum(1 for r in rl if r in sel)}/{len(rl)} "
+                          f"in_snapshot={sum(1 for r in rl if r in snap_ids)}/{len(rl)}")
+        revocation = {"journal": cost, "revoke": info, "model_output_bit_exact": byte_exact}
+        print(
+            f"[overfit:sparse_edit] journal per layer {cost}; revoked -> "
+            f"bit-exact={byte_exact} ({'OK' if byte_exact else 'RESIDUAL'}), "
+            f"max|dlogit|={(after_revoke - ref_logits).abs().max().item():.3e}"
+        )
+
     write_result(
         {
             "stage": "overfit_probe",
@@ -434,6 +499,8 @@ def main() -> int:
             "expert_drift": atom_drift,
             "mount_layer_indices": cfg.mount_layer_indices,
             "paired": paired,
+            "edit_selection": {str(k): int(v.numel()) for k, v in edit_sel.items()} if edit_sel else None,
+            "revocation": revocation,
             "order_permutation": permuted,
             "config": cfg.to_dict(),
         },

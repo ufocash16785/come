@@ -27,6 +27,7 @@ import torch
 
 from backbone import load_backbone
 from continual import (
+    EDIT_METHODS,
     SPARSE_METHODS,
     UPDATE_METHODS,
     segment_edges,
@@ -43,6 +44,7 @@ from continual import (
     replay_backward,
     make_silence_hook,
     role_batch,
+    select_edit_atoms,
     register_programs,
     program_stats,
     set_program_gate,
@@ -53,6 +55,7 @@ from continual import (
     write_position_mask,
 )
 from data import TokenStream, sha256_file
+from edit_journal import EditJournal
 from evaluate import eval_all, eval_qa, paired_bootstrap_ci
 from parallel_mount import load_memory_state_dict, memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
@@ -202,6 +205,13 @@ def main() -> int:
         params, opt = setup_method(model, mounted, cfg, args.method)
         n_trainable = sum(p.numel() for p in params)
         print(f"[stage3:{args.method}] trainable params={n_trainable / 1e6:.2f}M")
+    journals = {idx: EditJournal() for idx in mounted} if args.method in EDIT_METHODS else {}
+    if journals:
+        print(
+            f"[stage3:{args.method}] sparse atom edits: budget={cfg.edit_top_atoms} atoms/segment, "
+            f"select={cfg.edit_select_rule}, exclude_previous={cfg.edit_exclude_previous}, "
+            f"journal={cfg.journal_mode}, revoke={cfg.revoke_mode}, lr={cfg.update_lr_experts}"
+        )
 
     facts = protocol["triviaqa_new"]
     write_shots = protocol["fewshot"][: cfg.n_fewshot] if cfg.write_fewshot else None
@@ -350,6 +360,17 @@ def main() -> int:
                 )
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
+        edit_snap = edit_sel = None
+        if args.method in EDIT_METHODS:
+            edited = {idx: j.edited_ids for idx, j in journals.items()} if cfg.edit_exclude_previous else None
+            edit_sel = select_edit_atoms(model, mounted, cfg, batch, roles=roles, edited_ids=edited)
+            if cfg.journal_mode == "nonzero_rows":
+                edit_snap = {idx: journals[idx].snapshot(mounted[idx].memory, edit_sel[idx]) for idx in edit_sel}
+            if start % (cfg.fact_batch_size * 50) == 0:
+                print(
+                    f"[stage3:{args.method}] facts={start} atoms selected per layer: "
+                    f"{ {str(k): int(v.numel()) for k, v in edit_sel.items()} }"
+                )
         slots = {}
         loss_val = float("nan")
         if device.type == "cuda":
@@ -379,6 +400,9 @@ def main() -> int:
             if args.method in SPARSE_METHODS:
                 for idx, w in mounted.items():
                     mask_slot_gradients(w, slots[idx])
+            elif args.method in EDIT_METHODS:
+                for idx, w in mounted.items():
+                    mask_slot_gradients(w, edit_sel[idx])
             else:
                 torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
             opt.step()
@@ -386,6 +410,22 @@ def main() -> int:
             torch.cuda.synchronize()
             peak = torch.cuda.max_memory_allocated() / 2**30
             cost["peak_cuda_mem_gb"] = max(cost["peak_cuda_mem_gb"] or 0.0, round(peak, 2))
+        if args.method in EDIT_METHODS:
+            for idx, w in mounted.items():
+                touched[idx][edit_sel[idx]] = True
+                if cfg.journal_mode != "nonzero_rows":
+                    continue
+                edit = journals[idx].commit(seg, w.memory, edit_snap[idx],
+                                            n_facts=len(fact_chunk),
+                                            n_positions=int(batch["attention_mask"].sum()))
+                cost["edit_atoms"] = cost.get("edit_atoms", 0) + edit.n_atoms
+                cost["edit_bytes"] = cost.get("edit_bytes", 0) + sum(
+                    int(r["down"].numel() + r["up"].numel()) * 4 for r in edit.rows
+                )
+            print(
+                f"[stage3:{args.method}] segment {seg} journal: "
+                f"{ {str(i): journals[i].edits[seg].n_atoms if seg in journals[i].edits else 0 for i in journals} } atoms"
+            )
         cost["train_seconds"] += time.perf_counter() - t_batch
         for w in mounted.values():
             w.grad_mask = None  # evaluation and the next batch start unmasked
@@ -399,7 +439,10 @@ def main() -> int:
     if args.revoke_segment is not None and snap_b is None and args.method != "recombo_chain":
         snap_b = snapshot_params(params)  # the revoked segment was the last one
     final = record(len(facts), loss_val, final=True)
-    slots_touched = {str(k): int(v.sum()) for k, v in touched.items()} if args.method in SPARSE_METHODS else None
+    slots_touched = (
+        {str(k): int(v.sum()) for k, v in touched.items()}
+        if args.method in SPARSE_METHODS or args.method in EDIT_METHODS else None
+    )
     if slots_touched:
         print(f"[stage3:{args.method}] distinct slots ever updated: {slots_touched}")
 
@@ -425,6 +468,7 @@ def main() -> int:
             "curve": crv,
             "slots_touched": slots_touched,
             "program_stats": program_stats(mounted) if args.method == "recombo_chain" else None,
+            "edit_journal": {str(idx): j.summary() for idx, j in journals.items()} if journals else None,
             "data_manifest": protocol["_manifest"]["files"],
             "config": cfg.to_dict(),
             "segments": {"edges": fact_edges, "skip": args.skip_segment, "revoke": args.revoke_segment, **extra},
@@ -434,7 +478,15 @@ def main() -> int:
     print(f"[stage3] wrote {path}")
 
     if args.revoke_segment is not None:
-        if args.method == "recombo_chain":
+        if args.method in EDIT_METHODS and cfg.revoke_mode == "journal":
+            # v5-A: restore the rows the segment wrote (assignment, not subtraction)
+            info = {str(idx): journals[idx].revoke(w.memory, args.revoke_segment) for idx, w in mounted.items()}
+            exact = all(v["exact"] for v in info.values())
+            print(
+                f"[stage3:{args.method}] revoked segment {args.revoke_segment} by restoring the journal: "
+                f"{ {k: v['atoms'] for k, v in info.items()} } atoms, bit-exact={exact}"
+            )
+        elif args.method == "recombo_chain":
             # v4: revocation is deletion, not weight subtraction -- the basis and every
             # other entry were never overwritten, so nothing needs to be undone
             set_program_gate(mounted, "strict")
