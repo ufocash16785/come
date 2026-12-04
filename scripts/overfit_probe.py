@@ -55,7 +55,7 @@ from continual import (
     setup_method,
 )
 from data import build_qa_prompt
-from evaluate import eval_qa
+from evaluate import eval_qa, paired_bootstrap_ci
 from parallel_mount import load_memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
@@ -153,10 +153,14 @@ def main() -> int:
     control = protocol["triviaqa_new"][args.n_facts : 2 * args.n_facts]
     ctrl_ctx = eval_context_batch(tok, control, fewshot, device)
 
+    def f1_of(fact_list) -> dict:
+        return eval_qa(model, tok, device, fact_list, fewshot, cfg, limit=len(fact_list), per_example=True)
+
     def f1_now() -> dict:
-        return eval_qa(model, tok, device, facts, fewshot, cfg, limit=len(facts))
+        return f1_of(facts)
 
     before = f1_now()
+    ctrl_before = f1_of(control)
     with torch.no_grad():
         ctx0 = fact_loss(model, in_eval_ctx).item()
         bare0 = fact_loss(model, write_batch).item()
@@ -244,6 +248,31 @@ def main() -> int:
     set_program_gate(mounted, "strict")  # everything below is the deployed rule
 
     after = f1_now()
+    ctrl_after = f1_of(control)
+    paired = {
+        "trained_f1_before": before["f1"],
+        "trained_f1_after": after["f1"],
+        "control_f1_before": ctrl_before["f1"],
+        "control_f1_after": ctrl_after["f1"],
+        "trained_gain_ci": paired_bootstrap_ci(before["per_example_f1"], after["per_example_f1"]),
+        "control_gain_ci": paired_bootstrap_ci(ctrl_before["per_example_f1"], ctrl_after["per_example_f1"]),
+    }
+    paired["fact_specific_gain"] = (
+        paired["trained_gain_ci"]["mean"] - paired["control_gain_ci"]["mean"]
+    )
+    print(
+        f"[overfit:paired] trained facts F1 {before['f1']:.1f} -> {after['f1']:.1f}: gain "
+        f"{paired['trained_gain_ci']['mean']:+.2f} "
+        f"[{paired['trained_gain_ci']['lo']:+.2f}, {paired['trained_gain_ci']['hi']:+.2f}] "
+        f"over {paired['trained_gain_ci']['n']} questions"
+    )
+    print(
+        f"[overfit:paired] control facts F1 {ctrl_before['f1']:.1f} -> {ctrl_after['f1']:.1f}: gain "
+        f"{paired['control_gain_ci']['mean']:+.2f} "
+        f"[{paired['control_gain_ci']['lo']:+.2f}, {paired['control_gain_ci']['hi']:+.2f}] "
+        f"over {paired['control_gain_ci']['n']} questions"
+    )
+    print(f"[overfit:paired] fact-specific gain (trained - control): {paired['fact_specific_gain']:+.2f}")
     print(
         f"[overfit] F1 on the {len(facts)} trained facts: {before['f1']:.1f} -> {after['f1']:.1f} "
         f"(strict tau gate; the in-training readout below uses gate={train_gate})"
@@ -365,6 +394,7 @@ def main() -> int:
             "program_stats": stats,
             "chain_diagnostics": chain_diag,
             "mount_layer_indices": cfg.mount_layer_indices,
+            "paired": paired,
             "order_permutation": permuted,
             "config": cfg.to_dict(),
         },
