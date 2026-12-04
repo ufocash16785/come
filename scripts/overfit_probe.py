@@ -181,6 +181,20 @@ def main() -> int:
             )
 
     params, opt = setup_method(model, mounted, cfg, args.method)
+    atom_snapshot = None
+    if args.method == "recombo_chain" and not cfg.freeze_micro_experts:
+        # the atoms are trainable in this arm: keep a CPU copy so the report can say
+        # whether they actually moved (a negative result otherwise cannot be read)
+        atom_snapshot = {
+            idx: {k: v.detach().to("cpu", copy=True) for k, v in
+                  ((f"w_down.{b}", bank.w_down.weight) for b, bank in enumerate(w.memory.banks))}
+            for idx, w in mounted.items()
+        }
+        atom_snapshot.update({
+            idx: dict(snap, **{f"w_up.{b}": bank.w_up.weight.detach().to("cpu", copy=True)
+                               for b, bank in enumerate(mounted[idx].memory.banks)})
+            for idx, snap in atom_snapshot.items()
+        })
     train_gate = "open" if (args.gate_open or cfg.program_gate_mode == "open") and args.method == "recombo_chain" else "strict"
     set_program_gate(mounted, train_gate)
     scope = f" scope={cfg.memory_adam_scope}" if args.method == "memory_adam" else ""
@@ -347,6 +361,29 @@ def main() -> int:
         for a, f in zip(perm_f1["samples"], facts):
             print(f"[overfit:permute]   gold={f['answers'][0]!a}  permuted={a['raw']!a}")
 
+    atom_drift = None
+    if atom_snapshot is not None:
+        atom_drift = {}
+        for idx, snap in atom_snapshot.items():
+            banks = mounted[idx].memory.banks
+            down = torch.cat([bank.w_down.weight.detach().to("cpu") for bank in banks])
+            up = torch.cat([bank.w_up.weight.detach().to("cpu") for bank in banks])
+            ref_down = torch.cat([snap[f"w_down.{b}"] for b in range(len(banks))])
+            ref_up = torch.cat([snap[f"w_up.{b}"] for b in range(len(banks))])
+            moved = (down != ref_down).any(dim=1) | (up != ref_up).any(dim=1)
+            n = int(moved.sum())
+            print(
+                f"[overfit:recombo] layer {idx} expert drift: {n}/{moved.numel()} atoms changed "
+                f"({100 * n / moved.numel():.3f}%), relative L2 of w_down {(down - ref_down).norm() / ref_down.norm():.3e}, "
+                f"w_up {(up - ref_up).norm() / ref_up.norm():.3e}"
+            )
+            atom_drift[str(idx)] = {
+                "atoms_changed": n,
+                "atoms_total": int(moved.numel()),
+                "rel_l2_down": float((down - ref_down).norm() / ref_down.norm()),
+                "rel_l2_up": float((up - ref_up).norm() / ref_up.norm()),
+            }
+
     # per-layer chain diagnostics: do the C steps differ within a layer at all?
     chain_diag = None
     if args.method == "recombo_chain":
@@ -394,6 +431,7 @@ def main() -> int:
             "programs_registered": registered,
             "program_stats": stats,
             "chain_diagnostics": chain_diag,
+            "expert_drift": atom_drift,
             "mount_layer_indices": cfg.mount_layer_indices,
             "paired": paired,
             "order_permutation": permuted,

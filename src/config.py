@@ -103,6 +103,9 @@ class Config:
     program_gate_mode: str = "strict"
     # AdamW lr for the program parameters (logits / step scales / step encodings)
     update_lr_program: float = 0.05
+    # AdamW lr for the micro-experts when freeze_micro_experts=false (the contrast arm).
+    # Kept separate: the logits' lr applied to 117.4M atom coordinates destroys the basis.
+    update_lr_experts: float = 3e-4
     # which positions of the write prompt supply the address key c_m and the candidate pool
     program_address_positions: str = "qa"
     # optional per-step position vector p_t inside the chain
@@ -270,6 +273,7 @@ class Config:
         assert self.program_pool_init in PROGRAM_POOL_INITS
         assert self.program_address_positions in PROGRAM_ADDRESS_POSITIONS
         assert self.program_gate_mode in {"strict", "open"}
+        assert self.update_lr_program > 0 and self.update_lr_experts > 0
         assert 0.0 < self.program_routing_threshold <= 1.0, "program_routing_threshold is a cosine threshold in (0, 1]"
         assert self.program_gate_sharpness > 0.0
         assert 1 <= self.program_max_entries

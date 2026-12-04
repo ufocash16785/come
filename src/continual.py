@@ -404,7 +404,23 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
                         emb.weight.requires_grad_(True)
                         params.append(emb.weight)
         assert params, "recombo_chain has no trainable parameters yet -- call register_programs first"
-        opt = torch.optim.AdamW(params, lr=cfg.update_lr_program, weight_decay=0.0)
+        if cfg.freeze_micro_experts:
+            opt = torch.optim.AdamW(params, lr=cfg.update_lr_program, weight_decay=0.0)
+        else:
+            # the atoms need a far smaller step than the mixture logits (see update_lr_experts)
+            atom_ids = {id(p) for w in mounted.values() for bank in w.memory.banks
+                        for emb in (bank.w_up, bank.w_down) for p in [emb.weight]}
+            program = [p for p in params if id(p) not in atom_ids]
+            atoms = [p for p in params if id(p) in atom_ids]
+            opt = torch.optim.AdamW(
+                [{"params": program, "lr": cfg.update_lr_program},
+                 {"params": atoms, "lr": cfg.update_lr_experts}],
+                weight_decay=0.0,
+            )
+            print(
+                f"[stage3] recombo_chain contrast arm: {len(program)} program tensors at lr "
+                f"{cfg.update_lr_program}, {len(atoms)} atom tensors at lr {cfg.update_lr_experts}"
+            )
     else:  # sparse_memory / sparse_adam: slot values only; keys, biases and query projections stay frozen
         params = []
         for w in mounted.values():
