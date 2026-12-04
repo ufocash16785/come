@@ -92,7 +92,7 @@ v5-A 的機制與 v3 的 sparse memory 同源（同樣是稀疏值更新）。**
 |---|---|---|---|
 | `edit_top_atoms` | 2000 | 500 / 2000 / 8000 | **每批**可編輯原子數（`edit_selection_scope=per_batch`，即每 8 題重選一次；`per_segment` 則每季只選一次並重用） |
 | `edit_selection_scope` | `per_batch` | `per_batch`, `per_segment` | 選取粒度。帳本一律逐段累積，所以 per_batch 的實際成本會隨段內批次數膨脹 |
-| `edit_select_rule` | `activation` | `activation`, `tfidf`, `grad_norm` | 選原子規則 |
+| `edit_select_rule` | `activation` | `activation`, `count`, `tfidf`, `grad` | 選原子規則；`grad`＝以寫入 loss 的梯度平方和排序（一次丟棄的 backward，已實作） |
 | `update_lr_experts` | 3e-4 | 1e-4 / 3e-4 / 1e-3 | 已有（v4 對照臂引入）。**不可與 logits lr 混用**：0.05 套在 1.17 億座標上會打爛基底（dry-run 相對 L2 8.87×） |
 | `journal_mode` | `nonzero_rows` | `nonzero_rows`, `none` | 帳本粒度；`none` 只為成本對照 |
 | `revoke_mode` | `journal` | `journal`, `weight_delta` | v3 對照臂 |
@@ -173,3 +173,19 @@ v5-A 的機制與 v3 的 sparse memory 同源（同樣是稀疏值更新）。**
 | 全部參數密集（含 router）＝ v3 K5a | +17.53 | GSM8K 0.7205 |
 
 **結論**：在 router 凍結的前提下，「寫得多」本身就值 +8；router 可訓練再補 ~+9.5。所以 v5-A 的瓶頸是**覆蓋率**（可編輯座標數），不是機制。這也回頭解釋了 §1 的 v4 結果：凍結 router 等於把可達集合鎖在 15%，任何只動少數原子的寫入都不可能夠用。
+
+### 11.3 覆蓋率曲線（router 凍結、8 步、`write_positions=qa`、1,000 筆、配對 CI）
+
+| 每批可編輯原子 | 全流 distinct | gain (95% CI) | probe Δ | GSM8K |
+|---|---|---|---|---|
+| 500（tfidf） | 4,697 | +0.33 [−0.50, +1.20] | +0.08 | 0.7294 |
+| 2,000（activation，逐段互斥） | 9,843 | +0.15 [−0.32, +0.57] | +0.06 | 0.7292 |
+| 全部可達 6,242（`edit_top_atoms` 8000 與 65000 結果逐位數相同） | 9,843 | **+1.60 [+0.04, +3.24]** | **−2.15 [−4.02, −0.27]** | 0.7453 |
+| 全部 65,536 密集（`memory_adam_scope=values`，lr 1.5e-3） | 65,536 | **+7.96 [+5.99, +10.10]** | −1.05 [−3.18, +1.15] | 0.7665 |
+| 全參數密集（含 router）＝K5a | 全部 | +17.53 | — | 0.7205 |
+
+三個要點：
+
+1. **每批可達候選只有 6,242 顆**，所以 `edit_top_atoms` 超過它即飽和；凍結 router 下稀疏路線的天花板就是這個數字。
+2. **增益對覆蓋率單調**，但代價位置會移動：稀疏滿覆蓋先在 probe 上顯著受傷（−2.15），密集臂則是 GSM8K 明顯變差（0.7665）。判讀必須走 §7.1 的雙護欄。
+3. 稀疏滿覆蓋（+1.60）與密集（+7.96）之間仍夾著 lr（1e-3 vs 1.5e-3）與「梯度選原子 vs 激活選原子」兩項，正在逐一隔離。
