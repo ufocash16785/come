@@ -283,7 +283,7 @@ class Config:
         assert self.program_address_positions in PROGRAM_ADDRESS_POSITIONS
         assert self.program_gate_mode in {"strict", "open"}
         assert self.update_lr_program > 0 and self.update_lr_experts > 0
-        assert self.edit_select_rule in {"activation", "count"}
+        assert self.edit_select_rule in {"activation", "count", "tfidf"}
         assert self.journal_mode in {"nonzero_rows", "none"}
         assert self.revoke_mode in {"journal", "weight_delta"}
         assert self.edit_top_atoms >= 1  # clamped to the pool size at use time

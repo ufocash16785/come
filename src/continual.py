@@ -599,6 +599,7 @@ def select_edit_atoms(
     batch: Dict[str, torch.Tensor],
     roles: Optional[torch.Tensor] = None,
     edited_ids: Optional[Dict[int, torch.Tensor]] = None,
+    slots: Optional[Dict[int, torch.Tensor]] = None,
 ) -> Dict[int, torch.Tensor]:
     """Global expert ids a write may touch, per layer (spec/come_v5_spec.md §2.1 step 2).
 
@@ -630,7 +631,11 @@ def select_edit_atoms(
             out[idx] = torch.empty(0, dtype=torch.long, device=x.device)
             continue
         counts = batch_slot_counts(w, batch["attention_mask"]).to(x.device)  # non-pad positions
-        cand = counts.nonzero().squeeze(-1)
+        if slots is not None and idx in slots:
+            # an external rule chose the candidates (edit_select_rule="tfidf")
+            cand = slots[idx].to(x.device).to(torch.long).unique()
+        else:
+            cand = counts.nonzero().squeeze(-1)
         if cand.numel() and cfg.edit_exclude_previous and edited_ids and edited_ids.get(idx) is not None:
             taken_ids = edited_ids[idx]
             if taken_ids.numel():

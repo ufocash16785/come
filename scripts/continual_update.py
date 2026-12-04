@@ -174,7 +174,9 @@ def main() -> int:
     print(line(f"[stage3:{args.method}] before ", before) + f" ({before['eval_seconds']}s)")
 
     df, n_bg = None, 0
-    if args.method in SPARSE_METHODS:
+    if args.method in SPARSE_METHODS or (
+        args.method in EDIT_METHODS and cfg.edit_select_rule == "tfidf"
+    ):
         if cfg.sparse_df_source == "stream":
             df, n_bg = stream_document_frequency(
                 model, mounted, tok, protocol["triviaqa_new"], cfg.fact_batch_size, device
@@ -363,7 +365,20 @@ def main() -> int:
         edit_snap = edit_sel = None
         if args.method in EDIT_METHODS:
             edited = {idx: j.edited_ids for idx, j in journals.items()} if cfg.edit_exclude_previous else None
-            edit_sel = select_edit_atoms(model, mounted, cfg, batch, roles=roles, edited_ids=edited)
+            tfidf_sel = None
+            if cfg.edit_select_rule == "tfidf":
+                # K5a's rule: the rarest-in-the-background slots this batch actually touches
+                with torch.no_grad():
+                    model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+                tfidf_sel = {}
+                for idx, w in mounted.items():
+                    counts = batch_slot_counts(w, batch["attention_mask"])
+                    tfidf_sel[idx] = tfidf_top_slots(
+                        counts, df[idx], n_bg, cfg.sparse_top_t, positive_only=False
+                    )
+            edit_sel = select_edit_atoms(
+                model, mounted, cfg, batch, roles=roles, edited_ids=edited, slots=tfidf_sel
+            )
             if cfg.journal_mode == "nonzero_rows":
                 edit_snap = {idx: journals[idx].snapshot(mounted[idx].memory, edit_sel[idx]) for idx in edit_sel}
             if start % (cfg.fact_batch_size * 50) == 0:
