@@ -173,3 +173,26 @@ def test_second_protocol_instance_reuses_background_and_excludes_questions(tmp_p
         assert (a / FILES[key]).read_bytes() == (b / FILES[key]).read_bytes()
     seen = pd.seen_questions(a, ("triviaqa_new", "triviaqa_probe"))
     assert len(seen) > 0 and all(isinstance(q, str) for q in seen)
+
+
+def test_check_twins_finds_a_probe_question_that_was_written(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    from data import write_jsonl
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("check_twins", root / "scripts" / "check_twins.py")
+    ct = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ct)
+
+    make_dryrun_protocol(tmp_path / "p", seed=1)
+    from data import read_jsonl
+
+    new = read_jsonl(tmp_path / "p" / FILES["triviaqa_new"])
+    probe = read_jsonl(tmp_path / "p" / FILES["triviaqa_probe"])
+    assert ct.overlap([r["question"] for r in new], [r["question"] for r in probe])["normalised"] == 0
+    probe[0]["question"] = new[0]["question"].upper()  # same question, different spelling
+    write_jsonl(tmp_path / "p" / FILES["triviaqa_probe"], probe)
+    assert ct.overlap([r["question"] for r in new], [r["question"] for r in probe])["normalised"] == 1
+    assert ct.report([tmp_path / "p"]) == 1

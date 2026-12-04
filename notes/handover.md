@@ -732,7 +732,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 
 **指令（按順序；full 那支必須重現舊 run：branch 增益 +17.53、full FT 增益 +16.52，否則先停）**
 ```
-git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
+git pull; ./run.sh -m pytest -q tests            # 應為 87 passed
 # 分支（K5a 的設定）
 ./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
   --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
@@ -796,7 +796,7 @@ git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
 
 **到這裡為止的整體狀態（誠實版）**：在同增益（約 +17）下，分支與 full FT 5e-7 在問答遺忘、撤銷性上打平，GSM8K NLL 較差，delta 較小。沒有找到分支獨有的優勢；剩下沒測的是每批一個 Bank 的結構性隔離（階段 4 的 P1b）、`data_seed` 換批次、長／高衝突流。下一步由使用者決定（見回覆）。
 
-### 9.w Plan B：含重播的 full FT（新基線，2026-12-03，使用者要求；程式 86 passed，只做過 dry-run，尚未交給 4090）
+### 9.w Plan B：含重播的 full FT（新基線，2026-12-03，使用者要求；程式 87 passed，只做過 dry-run，尚未交給 4090）
 
 **為什麼要有它**：使用者把成功標準改成「新能力增加、舊能力不低於重訓、成本比重訓低」。業界真正的「重訓」是**新舊資料混合的繼續預訓練（含重播）**：新知識進來時混入舊資料，用配比控制遺忘，成本隨 token 數增加。我們到目前為止的 full FT 只吃新事實、沒有重播，所以少了這一條基線。
 **限制（使用者的決定）**：沒有能力重播 Qwen2.5-0.5B 的原始訓練資料（不公開）。所以重播用**代理語料**：協定裡的 `background_train`（DCLM 網頁文字，2 萬篇）。代理語料不是原模型的分佈，**保護力只會低於真重播**；Plan B 因此是「可行的重播」，不是「理想的重播」。報告必須這樣標。沒有原始資料時另一條路是對原模型做 logit 蒸餾當錨點（不需要資料，但需要對原模型多做一次前向），**本計畫不做**，記在這裡備查。
@@ -806,7 +806,7 @@ git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
 
 **指令（原協定 `data/`，這樣才能與既有 run 配對；順序建議在 `data_s2` 回報之後）**
 ```
-git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
+git pull; ./run.sh -m pytest -q tests            # 應為 87 passed
 # 0. 成本重測（結果必須與原 run 逐位相同，否則先停；同時是確定性檢查）
 ./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
   --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
@@ -849,7 +849,7 @@ git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
 
 **指令（按順序）**
 ```
-git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
+git pull; ./run.sh -m pytest -q tests            # 應為 87 passed
 ./run.sh scripts/prepare_data.py --data-dir data_s2 --data-seed 20261202 --reuse-background-from data --exclude-from data
 ./run.sh scripts/make_kmeans_branch.py --override data_dir=data_s2 --override run_id=qwen05b_s2 --init-checkpoint checkpoints/qwen05b_base_warmup.pt
 # 分支（K5a 的設定，一個字都不改）
@@ -904,7 +904,7 @@ git pull; ./run.sh -m pytest -q tests            # 應為 86 passed
 - **分支自己的 NQ 下降變得可偵測**：−1.30 [−2.49,−0.09]，CI 不含 0（第一批是 −0.46 [−1.72,+0.82]）。換成相對值是 −11.7%（11.10 → 9.80），**超過先前「存得下且不傷模型」那一列的 5% 線**；full FT 5e-7 是 −0.54（−4.9%，剛好壓線）。分支與 full FT 的配對差仍跨 0，所以不能說分支「比 full FT 忘得多」，但用「點估計 ≤ 5%」這條事先訂的線，**分支在第二批沒有過**。
 - 增益與 NLL 的方向和第一批一致；分支的早段（第一個四等分 +11.1）仍明顯低於晚段（+21.7），full FT 較平；兩批相同，但每段 CI 約 ±3，只當觀察。
 
-**需要查證的協定問題（我的推測，未驗證）**：`prepare_data` 回報 TriviaQA 排除了 2744 列，而舊協定的新事實加 probe 只有 1500 題。差的 1244 列最合理的解釋是 TriviaQA 的 rc validation 有 17,944 列但題目只有約 1.1 萬個（同一題在 web 與 wikipedia 兩份各出現一次）。若是如此，**舊協定的 probe（500 題）裡約有 4% 的題目在新事實裡有同題的孿生列**（粗估約 20 題），也就是 probe 並非完全沒寫過；對所有方法的 probe 變化大約偏高 +0.7 F1（增益越高偏越多）。同增益的方法間比較不受影響，但絕對的「probe 變化」要打折；`data_s2` 因為用題目文字排除，**新事實與 probe 之間仍可能有同樣的孿生題**（排除只擋了舊協定，沒有擋新協定內部）。指令（離線，不佔 GPU）：統計 `data/` 與 `data_s2/` 各自 triviaqa_new 與 triviaqa_probe 的題目文字交集數，與 new 內部的重複數。
+**需要查證的協定問題（我的推測，未驗證）**：`prepare_data` 回報 TriviaQA 排除了 2744 列，而舊協定的新事實加 probe 只有 1500 題。差的 1244 列最合理的解釋是 TriviaQA 的 rc validation 有 17,944 列但題目只有約 1.1 萬個（同一題在 web 與 wikipedia 兩份各出現一次）。若是如此，**舊協定的 probe（500 題）裡約有 4% 的題目在新事實裡有同題的孿生列**（粗估約 20 題），也就是 probe 並非完全沒寫過；對所有方法的 probe 變化大約偏高 +0.7 F1（增益越高偏越多）。同增益的方法間比較不受影響，但絕對的「probe 變化」要打折；`data_s2` 因為用題目文字排除，**新事實與 probe 之間仍可能有同樣的孿生題**（排除只擋了舊協定，沒有擋新協定內部）。指令（離線，不佔 GPU）：`./run.sh scripts/check_twins.py data data_s2`（87 passed；印每組集合內部的重複題數、各集合兩兩的交集與例子、各協定「probe 裡有幾題也在新事實裡」；probe 與新事實有交集時 exit code 1）。
 
 ### 9.x 局部性診斷：token 角色與 product key 列／行集中度（2026-12-02 新增；第一輪已回報，結果與後續見本節末）
 
@@ -1596,7 +1596,7 @@ python -m venv .venv
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（**56 筆 stage3 run**；該檔共 66 列 = 1 筆 stage1 + 1 筆 stage2 + 56 筆 stage3 + 8 筆 overfit_probe，先前誤記為 66 筆 stage3）。
 - **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。第三輪（位置分桶）也已回報：集中同時來自「序列前段」與「問答內容」兩種效應。第四輪（query／子鍵幾何與路由介入）也已回報：子鍵長度不是原因；序列前段的 query 彼此幾乎相同（位置 0 完全相同）；重估 BatchNorm 只修掉一部分；暖身後的路由在背景語料上就有六成權重落在 1% 的 slot。四輪的總結在 §9.x 末。第五輪（K-Means 播種當成不訓練的路由介入）也已回報：在會寫入的位置上，最忙 1% slot 的加權佔比從 91% 降到 39%，背景語料從 62% 降到 12%。「K-Means 分支 + 限制寫入位置」的寫入實驗（K1、K2）已跑完並回報：K1 增益 +13.14 [+10.23,+16.00]，但 NQ 6.71、probe 17.94 比舊線差很多、GSM8K NLL 0.7362 比舊線都好；限制寫入位置有很大的獨立貢獻（K1 對 K2）。**閘門與 K5 都已跑完**：alpha=0.5 達到「贏過 full FT 3e-7」；樣本外的 K5a（lr 1.5e-3 × 8 步）增益 +17.53 [+15.04,+20.00]、NQ −0.46 [−1.72,+0.82]、probe −1.49 [−3.87,+0.92]、NLL 0.7205，與 full FT 3e-7 的配對 NQ／probe 沒有可偵測的差異；正確的同增益對照是 B2（5e-7），問答遺忘打平。K1 的損傷是劑量造成的（先前「K-Means 把傷害轉移到問答格式」「打散位址不減少干擾」的說法已撤回）。**（已於 2026-12-02 晚跑完，見 §9.x 末「R1–R3 結果」：NLL 優勢消失，問答遺忘打平）原先尚未決定**：純模型起點的 full FT 對照（判定 NLL 優勢是否只是起點人工效應）、只用題目擬合的 K-Means 對照（`make_kmeans_branch.py --fit-prompts-only`，dry-run）、對 B2 的配對；指令、事先訂定的判讀在 §9.x 末「K5 結果」，**等使用者決定**。**注意：階段 3 的「寫入前」是暖身分支開著的狀態（GSM8K NLL 0.7334），純模型是 0.7149，K-Means 線從純模型起算，跨線只比寫入後的絕對值。**
 - **2026-12-02 晚**：R1–R3 已判讀（§9.x 末）；撤銷性實驗已跑完並判讀（§9.y 末）：分支與 full FT 的單段權重差相減都成立（E 0.94／0.97），撤銷性不是分支獨有。使用者決定先換 `data_seed`：第二個協定實例 `data_s2` 的程式與判讀表已就緒（§9.z，85 passed，真實下載路徑只做過 dry-run），尚未交給 4090。
-- **2026-12-03**：`data_s2`（第二批事實，data_seed 20261202）已跑完並判讀（§9.z 末）：問答遺忘打平與 GSM8K NLL 劣勢（+0.033）都在第二批重現；分支自己的 NQ 下降在第二批可偵測（−1.30 [−2.49,−0.09]，−11.7%，超過 5% 線）。Plan B（含重播的 full FT，§9.w）的程式、成本計帳（每個 run 的 `cost` 欄）與判讀表已就緒（86 passed，只做過 dry-run），**尚未交給 4090**。待查：TriviaQA 同題孿生列（probe 與新事實可能有約 4% 重疊，§9.z 末）。
+- **2026-12-03**：`data_s2`（第二批事實，data_seed 20261202）已跑完並判讀（§9.z 末）：問答遺忘打平與 GSM8K NLL 劣勢（+0.033）都在第二批重現；分支自己的 NQ 下降在第二批可偵測（−1.30 [−2.49,−0.09]，−11.7%，超過 5% 線）。Plan B（含重播的 full FT，§9.w）的程式、成本計帳（每個 run 的 `cost` 欄）與判讀表已就緒（87 passed，只做過 dry-run），**尚未交給 4090**。待查：TriviaQA 同題孿生列（probe 與新事實可能有約 4% 重疊，§9.z 末）。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。
