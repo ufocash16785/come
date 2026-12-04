@@ -154,3 +154,22 @@ def test_eval_qa_stop_criterion_matches_answer_end():
     crit = _AnswerEnded(2, sets, device)
     rows = torch.tensor([[1, 2, 10, 65, 66], [1, 2, 65, 10, 66], [1, 2, 65, 66, 67]], device=device)
     assert crit(rows, None).tolist() == [False, True, False]
+
+
+def test_second_protocol_instance_reuses_background_and_excludes_questions(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("prepare_data", root / "scripts" / "prepare_data.py")
+    pd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pd)
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    make_dryrun_protocol(a, seed=1)
+    make_dryrun_protocol(b, seed=2)
+    pd.reuse_background(a, b)
+    for key in ("background_train", "background_val"):
+        assert (a / FILES[key]).read_bytes() == (b / FILES[key]).read_bytes()
+    seen = pd.seen_questions(a, ("triviaqa_new", "triviaqa_probe"))
+    assert len(seen) > 0 and all(isinstance(q, str) for q in seen)

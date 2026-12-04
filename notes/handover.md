@@ -732,7 +732,7 @@ C2 全中事先訂的「可用」條件（增益 ≥ +3.6、NQ 下降 ≤ 15%、
 
 **指令（按順序；full 那支必須重現舊 run：branch 增益 +17.53、full FT 增益 +16.52，否則先停）**
 ```
-git pull; ./run.sh -m pytest -q tests            # 應為 84 passed
+git pull; ./run.sh -m pytest -q tests            # 應為 85 passed
 # 分支（K5a 的設定）
 ./run.sh scripts/continual_update.py --method memory_adam --init-checkpoint checkpoints/qwen05b_base_kmeans.pt \
   --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
@@ -795,6 +795,50 @@ git pull; ./run.sh -m pytest -q tests            # 應為 84 passed
 5. 唯一可量的差別是 delta 大小：分支 6.4 千萬元素對 full FT 4.9 億（約 7.7 倍）。這是儲存與套用成本，不是能力差別；分支的 delta 也不稀疏（54.9% 非零）。L2 不可比（不同參數空間）。
 
 **到這裡為止的整體狀態（誠實版）**：在同增益（約 +17）下，分支與 full FT 5e-7 在問答遺忘、撤銷性上打平，GSM8K NLL 較差，delta 較小。沒有找到分支獨有的優勢；剩下沒測的是每批一個 Bank 的結構性隔離（階段 4 的 P1b）、`data_seed` 換批次、長／高衝突流。下一步由使用者決定（見回覆）。
+
+### 9.z 換一批事實（第二個協定實例 `data_s2`，2026-12-03；使用者同意；程式 85 passed，真實下載路徑只做過 dry-run）
+
+**問的問題**：「分支與 full FT 在同增益下問答遺忘打平、撤銷性兩邊都成立、NLL 分支較差」是不是這一批事實的特性？**不是重新調參**：兩個方法的設定凍結成先前的值，只換資料。
+
+**協定處理（升版的做法）**：不覆蓋 `data/`（舊結果全部依賴它的 sha256）。新增獨立目錄 `data_s2/`，`data_seed=20261202`，與舊協定並存；規格書 §2 加一行說明。
+- 換掉的：triviaqa_new（新事實 1000）、probe 500、NQ heldout 1000、GSM8K 500、few-shot 5 筆。few-shot 也換，所以 NQ 的提示與 before 數字都會不同，**跨協定只比增益與變化量，不比絕對值**。
+- 沒換的：background_train／val（與 seed 無關）。用 `--reuse-background-from data` 直接複製，**暖身 checkpoint `qwen05b_base_warmup.pt` 仍然有效、不重做、不覆蓋**。
+- `--exclude-from data`：新事實與新評測集排除舊協定同名集合出現過的題目，兩批事實不重疊。
+- 輸出檔名用 `--override run_id=qwen05b_s2`，所以 checkpoint 與 runs.jsonl 的 run_id 都帶 `qwen05b_s2_`，不會蓋掉 `qwen05b_base_kmeans.pt`。
+
+**指令（按順序）**
+```
+git pull; ./run.sh -m pytest -q tests            # 應為 85 passed
+./run.sh scripts/prepare_data.py --data-dir data_s2 --data-seed 20261202 --reuse-background-from data --exclude-from data
+./run.sh scripts/make_kmeans_branch.py --override data_dir=data_s2 --override run_id=qwen05b_s2 --init-checkpoint checkpoints/qwen05b_base_warmup.pt
+# 分支（K5a 的設定，一個字都不改）
+./run.sh scripts/continual_update.py --override data_dir=data_s2 --override run_id=qwen05b_s2 --method memory_adam --init-checkpoint checkpoints/qwen05b_s2_kmeans.pt \
+  --override update_lr_memory_adam=1.5e-3 --override update_steps_per_batch=8 --override memory_adam_scope=values \
+  --override write_fewshot=true --override write_shots_mix=true --override write_positions=qa --tag km_qa_lr15
+# full FT 從純模型起算（兩支，設定與 ft_pure_3e7／ft_pure_5e7 相同）
+./run.sh scripts/continual_update.py --override data_dir=data_s2 --override run_id=qwen05b_s2 --method backbone_ft --init-checkpoint checkpoints/qwen05b_s2_kmeans.pt \
+  --override update_lr_backbone_ft=5.0e-7 --override update_steps_per_batch=4 --override write_fewshot=true --override write_shots_mix=true --tag ft_pure_5e7
+（同上，lr 3.0e-7，--tag ft_pure_3e7）
+./run.sh scripts/paired_runs.py --a qwen05b_s2_backbone_ft_ft_pure_5e7 --b qwen05b_s2_memory_adam_km_qa_lr15
+./run.sh scripts/paired_runs.py --a qwen05b_s2_backbone_ft_ft_pure_3e7 --b qwen05b_s2_memory_adam_km_qa_lr15
+```
+**先檢查（任一不符就停）**：`prepare_data` 印的排除筆數與各檔列數（新事實 1000、probe 500 …）；`data_s2` 的 background 兩檔 sha256 與 `data/` 逐位相同；`make_kmeans_branch` 的 max |logit diff| 必須是 0.0；三支 run 的 before 必須完全相同（同一個 checkpoint 與協定，共用快取）。**回報**：上述檢查的原文、三支 run 的最終行與四等分增益、兩個配對的輸出。估計約 1 小時（分支 13 分鐘、full FT 各約 25 分鐘、K-Means 擬合數分鐘）。
+
+**判讀（事先訂定；B = 分支 km_qa_lr15，F5／F3 = full FT 5e-7／3e-7；一律比 s2 內的值）**
+
+| 觀察 | 結論 |
+|---|---|
+| F5 的增益與第一批的 +16.5 差 > 5 | 增益水準本身隨批次大幅變動；之前所有單批結論的增益數字要加上這個不確定性，後面各列仍照下面判 |
+| B 的增益落在 F3 與 F5 的增益之間，或與 F5 差在 ±3 內 | 同增益可比，用下面三列 |
+| B 的增益在 F3、F5 範圍之外且差 > 3 | 增益不匹配，只報告數字，**不宣稱打平或勝負** |
+| B 對 F（較近的那支）的 NQ、probe 配對 CI 都跨 0 | 問答遺忘打平在第二批重現 |
+| 任一軸 CI 全在 0 之上／之下 | 第二批上分支較好／full FT 較好；第一批的「打平」是批次特性，報告兩批並列 |
+| dNLL(B) − dNLL(F) ≥ +0.015 | 分支的 GSM8K NLL 劣勢在第二批重現（第一批 +0.018） |
+| 上式在 ±0.005 內 | 劣勢沒有重現，第一批是批次特性 |
+| 其餘（0.005–0.015） | 無法判定，明說 |
+| 前兩類都重現 | 邊界報告可以寫成「在兩批事實上，分支與 full FT 問答遺忘打平、NLL 較差」；撤銷性實驗的第二批重跑非必要 |
+
+**不做**：不調 lr、不改步數、不加新變體、不重做暖身、不重跑撤銷性（除非上表指向需要）。限制：兩批只是兩個樣本，打平不等於沒有差異；probe 500 題 CI 約 ±2.4。
 
 ### 9.x 局部性診斷：token 角色與 product key 列／行集中度（2026-12-02 新增；第一輪已回報，結果與後續見本節末）
 
@@ -1485,7 +1529,7 @@ python -m venv .venv
 
 - 夜間兩批佇列全部跑完並回報：F（4 支）、G（2 支）、H（3 支）、E0–E3（4 支）、M1／M2（2 支）、R1–R3（3 支）、B1–B4（4 支）、T0／T1（2 支）、X1（1 支），加上 S1 的 9 組配對與 S2 的 seed 驗證。全部在 `results/runs.jsonl`（**56 筆 stage3 run**；該檔共 66 列 = 1 筆 stage1 + 1 筆 stage2 + 56 筆 stage3 + 8 筆 overfit_probe，先前誤記為 66 筆 stage3）。
 - **2026-12-02 下午（開發機，70 passed）**：`diagnose_branch.py` 加了 token roles 與 grid usage，第一輪已回報：路由在 QA 文字上高度集中（1% 的 slot 拿走約九成選取），寫入對沒寫過的題目加上同樣大小的輸出。第二輪（background 對照、加權使用率、hot／cold 拆分）也已回報：四分之三的增益與全部的 NQ 下降都來自約 650 個每個輸入都會讀到的 slot，而且這種集中只出現在 QA 文字（背景語料上是 44%）。第三輪（位置分桶）也已回報：集中同時來自「序列前段」與「問答內容」兩種效應。第四輪（query／子鍵幾何與路由介入）也已回報：子鍵長度不是原因；序列前段的 query 彼此幾乎相同（位置 0 完全相同）；重估 BatchNorm 只修掉一部分；暖身後的路由在背景語料上就有六成權重落在 1% 的 slot。四輪的總結在 §9.x 末。第五輪（K-Means 播種當成不訓練的路由介入）也已回報：在會寫入的位置上，最忙 1% slot 的加權佔比從 91% 降到 39%，背景語料從 62% 降到 12%。「K-Means 分支 + 限制寫入位置」的寫入實驗（K1、K2）已跑完並回報：K1 增益 +13.14 [+10.23,+16.00]，但 NQ 6.71、probe 17.94 比舊線差很多、GSM8K NLL 0.7362 比舊線都好；限制寫入位置有很大的獨立貢獻（K1 對 K2）。**閘門與 K5 都已跑完**：alpha=0.5 達到「贏過 full FT 3e-7」；樣本外的 K5a（lr 1.5e-3 × 8 步）增益 +17.53 [+15.04,+20.00]、NQ −0.46 [−1.72,+0.82]、probe −1.49 [−3.87,+0.92]、NLL 0.7205，與 full FT 3e-7 的配對 NQ／probe 沒有可偵測的差異；正確的同增益對照是 B2（5e-7），問答遺忘打平。K1 的損傷是劑量造成的（先前「K-Means 把傷害轉移到問答格式」「打散位址不減少干擾」的說法已撤回）。**（已於 2026-12-02 晚跑完，見 §9.x 末「R1–R3 結果」：NLL 優勢消失，問答遺忘打平）原先尚未決定**：純模型起點的 full FT 對照（判定 NLL 優勢是否只是起點人工效應）、只用題目擬合的 K-Means 對照（`make_kmeans_branch.py --fit-prompts-only`，dry-run）、對 B2 的配對；指令、事先訂定的判讀在 §9.x 末「K5 結果」，**等使用者決定**。**注意：階段 3 的「寫入前」是暖身分支開著的狀態（GSM8K NLL 0.7334），純模型是 0.7149，K-Means 線從純模型起算，跨線只比寫入後的絕對值。**
-- **2026-12-02 晚**：R1–R3 已判讀（§9.x 末）；撤銷性實驗已跑完並判讀（§9.y 末）：分支與 full FT 的單段權重差相減都成立（E 0.94／0.97），撤銷性不是分支獨有。
+- **2026-12-02 晚**：R1–R3 已判讀（§9.x 末）；撤銷性實驗已跑完並判讀（§9.y 末）：分支與 full FT 的單段權重差相減都成立（E 0.94／0.97），撤銷性不是分支獨有。使用者決定先換 `data_seed`：第二個協定實例 `data_s2` 的程式與判讀表已就緒（§9.z，85 passed，真實下載路徑只做過 dry-run），尚未交給 4090。
 - **新加入的工具**（都已推送並有測試）：`--save-branch`、`scripts/diagnose_branch.py`（含 `--transfer`）、`scripts/paired_runs.py`、`sparse_adam`、`sparse_df_source`、`write_fewshot`、`write_shots_mix`、written-fact gain 的配對 CI。
 - **確定性驗證**：`--override seed=1` 與 seed=0 逐位相同，所以不要再安排 seed 重複；要增加證據只能動 `data_seed`（協定升版，需使用者同意）。
 - **磁碟**：`checkpoints/` 3.6 G（7 顆 474 MB 的 `_final.pt`）。留 `qwen05b_base_warmup.pt`（不可再生）＋當前工作點（`..._lr3e-3_s8_values_fsmix`、`..._lr2e-3_s8_values_fsmix`、`..._lr3e-3_s8_values_ci`）即可；其餘用同參數重跑會得同樣數字。備份在 `/home/cash/backups/come_20261202_0657`（3.6 G）。

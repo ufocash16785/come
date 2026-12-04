@@ -65,7 +65,7 @@ h_out = FFN_orig(h) + Δ_mem(h)
 | `background_train.jsonl` | DCLM-baseline 串流前段 | 20000 篇 | 暖身、背景存取頻率 | LM loss |
 | `background_val.jsonl` | DCLM-baseline 串流，不重疊 | 500 篇 | 暖身驗證、使用率 | LM loss、使用率 |
 
-抽樣種子固定為 `data_seed=20261201`。QA 以 5-shot 閉卷提示、greedy 解碼、SQuAD 式正規化 F1（對所有別名取最大值）。
+抽樣種子固定為 `data_seed=20261201`。（2026-12-03 增補：第二個協定實例放在 `data_s2/`，`data_seed=20261202`，背景檔複製自 `data/`，QA 與 GSM8K 題目排除第一個實例出現過的題目；兩個實例並存，第一個實例不變。）QA 以 5-shot 閉卷提示、greedy 解碼、SQuAD 式正規化 F1（對所有別名取最大值）。
 
 ## 3. Config 軸
 
