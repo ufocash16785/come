@@ -600,6 +600,7 @@ def select_edit_atoms(
     roles: Optional[torch.Tensor] = None,
     edited_ids: Optional[Dict[int, torch.Tensor]] = None,
     slots: Optional[Dict[int, torch.Tensor]] = None,
+    scores: Optional[Dict[int, torch.Tensor]] = None,
 ) -> Dict[int, torch.Tensor]:
     """Global expert ids a write may touch, per layer (spec/come_v5_spec.md §2.1 step 2).
 
@@ -634,6 +635,9 @@ def select_edit_atoms(
         if slots is not None and idx in slots:
             # an external rule chose the candidates (edit_select_rule="tfidf")
             cand = slots[idx].to(x.device).to(torch.long).unique()
+        elif scores is not None and idx in scores:
+            # gradient rule: every atom the batch routed is a candidate
+            cand = (scores[idx] > 0).nonzero().squeeze(-1).to(x.device)
         else:
             cand = counts.nonzero().squeeze(-1)
         if cand.numel() and cfg.edit_exclude_previous and edited_ids and edited_ids.get(idx) is not None:
@@ -645,7 +649,9 @@ def select_edit_atoms(
         if cand.numel() == 0:
             out[idx] = cand
             continue
-        if cfg.edit_select_rule == "count":
+        if scores is not None and idx in scores:
+            score = scores[idx].to(x.device)[cand]
+        elif cfg.edit_select_rule == "count":
             score = counts[cand].float()
         else:
             rows = mem.gather_experts(cand)[0]  # w_down rows of the candidates [n_cand, d]
@@ -653,4 +659,29 @@ def select_edit_atoms(
             score = (counts[cand].float() / counts.sum().clamp(min=1)) * act.mean(dim=1)
         take = min(cfg.edit_top_atoms, cand.numel())
         out[idx] = cand[score.topk(take).indices].sort().values
+    return out
+
+@torch.no_grad()
+def grad_norm_scores(mounted: Dict[int, ParallelMemoryFFN]) -> Dict[int, torch.Tensor]:
+    """Per-atom squared gradient norm of the write loss, summed over both matrices.
+
+    Only atoms that the batch actually routed have a non-zero gradient, so this is a
+    gradient-driven candidate ranking (spec §6, `edit_select_rule="grad"`). Call it right
+    after the write loss has been back-propagated.
+    """
+    out: Dict[int, torch.Tensor] = {}
+    for idx, w in mounted.items():
+        rows = []
+        for bank in w.memory.banks:
+            for emb in (bank.w_down, bank.w_up):
+                g = emb.weight.grad
+                rows.append(
+                    torch.zeros(emb.weight.shape[0], device=emb.weight.device)
+                    if g is None
+                    else g.detach().pow(2).sum(dim=1)
+                )
+        total = rows[0].clone()
+        for r in rows[1:]:
+            total = total + r
+        out[idx] = total
     return out

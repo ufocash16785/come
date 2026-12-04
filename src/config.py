@@ -284,7 +284,7 @@ class Config:
         assert self.program_address_positions in PROGRAM_ADDRESS_POSITIONS
         assert self.program_gate_mode in {"strict", "open"}
         assert self.update_lr_program > 0 and self.update_lr_experts > 0
-        assert self.edit_select_rule in {"activation", "count", "tfidf"}
+        assert self.edit_select_rule in {"activation", "count", "tfidf", "grad"}
         assert self.edit_selection_scope in {"per_batch", "per_segment"}
         assert self.journal_mode in {"nonzero_rows", "none"}
         assert self.revoke_mode in {"journal", "weight_delta"}

@@ -44,6 +44,7 @@ from continual import (
     replay_backward,
     make_silence_hook,
     role_batch,
+    grad_norm_scores,
     select_edit_atoms,
     register_programs,
     program_stats,
@@ -366,7 +367,14 @@ def main() -> int:
         edit_snap = edit_sel = None
         if args.method in EDIT_METHODS:
             edited = {idx: j.edited_ids for idx, j in journals.items()} if cfg.edit_exclude_previous else None
-            tfidf_sel = None
+            tfidf_sel = grad_sel = None
+            if cfg.edit_select_rule == "grad":
+                # rank atoms by the write loss' own gradient (spec §6); this pass is
+                # discarded, the real write steps start below from a zeroed grad
+                opt.zero_grad(set_to_none=True)
+                fact_loss(model, batch).backward()
+                grad_sel = grad_norm_scores(mounted)
+                opt.zero_grad(set_to_none=True)
             if cfg.edit_select_rule == "tfidf":
                 # K5a's rule: the rarest-in-the-background slots this batch actually touches
                 with torch.no_grad():
@@ -386,7 +394,8 @@ def main() -> int:
                     }
             else:
                 edit_sel = select_edit_atoms(
-                    model, mounted, cfg, batch, roles=roles, edited_ids=edited, slots=tfidf_sel
+                    model, mounted, cfg, batch, roles=roles, edited_ids=edited,
+                    slots=tfidf_sel, scores=grad_sel,
                 )
                 if cfg.edit_selection_scope == "per_segment":
                     selection_cache[seg] = edit_sel
