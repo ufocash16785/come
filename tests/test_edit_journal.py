@@ -224,3 +224,35 @@ def test_sparse_edit_method_trains_only_weights_not_the_router():
     assert len(params) == len(trainable)
     for name in trainable:
         assert "keys" not in name and "query_projs" not in name and "bank_bias" not in name
+
+
+def test_two_commits_in_the_same_segment_restore_the_earliest_rows():
+    """A quarter of the stream is many write batches; the journal must keep the first one."""
+    cfg = _cfg()
+    model, tok, device, mounted = _model(cfg)
+    batch = _batch(device)
+    mem = mounted[1].memory
+    before = {k: v.detach().clone() for k, v in mem.state_dict().items()}
+
+    journal = EditJournal()
+    params, opt = setup_method(model, mounted, cfg, "sparse_edit")
+    sel = select_edit_atoms(model, mounted, cfg, batch)
+    for lr in (1e-2, 2e-2):
+        for group in opt.param_groups:
+            group["lr"] = lr
+        snap = journal.snapshot(mem, sel[1])
+        opt.zero_grad()
+        loss = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits.float().pow(2).mean()
+        loss.backward()
+        for idx, w in mounted.items():
+            mask_slot_gradients(w, sel[idx])
+        opt.step()
+        journal.commit(0, mem, snap, n_facts=2, n_positions=12)
+
+    assert journal.edits[0].n_facts == 2
+    assert not torch.equal(mem.state_dict()["banks.0.w_down.weight"], before["banks.0.w_down.weight"])
+    info = journal.revoke(mem, 0)
+    after = mem.state_dict()
+    for key in ("banks.0.w_down.weight", "banks.0.w_up.weight"):
+        assert torch.equal(after[key], before[key]), key
+    assert info["exact"] is True

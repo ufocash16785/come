@@ -112,7 +112,12 @@ class EditJournal:
     ) -> SegmentEdit:
         """Keep only the rows that actually changed; store their *before* values."""
         self._check_owner(mem)
-        already = set(self.edited_ids.tolist())
+        already = set()
+        for other_seg, other in self.edits.items():
+            if other_seg == segment:
+                continue
+            for row in other.rows:
+                already.update(int(i) + int(row["offset"]) for i in row["local"])
         edit = SegmentEdit(segment=segment, n_facts=n_facts, n_positions=n_positions)
         for row in snap:
             b, local = row["bank"], row["local"]
@@ -136,8 +141,46 @@ class EditJournal:
                     "up": row["up"][keep].clone(),
                 }
             )
-        self.edits[segment] = edit
-        return edit
+        prev = self.edits.get(segment)
+        if prev is None:
+            self.edits[segment] = edit
+            return edit
+
+        # Same segment, later batch: keep the snapshot the segment started from and never
+        # overwrite a row that an earlier batch of this segment already saved.
+        seen = set()
+        for row in prev.rows:
+            seen.update(int(i) + int(row["offset"]) for i in row["local"])
+        for row in edit.rows:
+            ids = [int(i) + int(row["offset"]) for i in row["local"]]
+            keep = torch.tensor(
+                [j for j, gid in enumerate(ids) if gid not in seen],
+                dtype=torch.long,
+            )
+            if keep.numel() == 0:
+                continue
+            row = {
+                "bank": row["bank"],
+                "offset": row["offset"],
+                "local": row["local"][keep],
+                "down": row["down"][keep],
+                "up": row["up"][keep],
+            }
+            seen.update(int(i) + int(row["offset"]) for i in row["local"])
+            for slot, old in enumerate(prev.rows):
+                if old["bank"] == row["bank"]:
+                    prev.rows[slot] = {
+                        "bank": old["bank"],
+                        "offset": old["offset"],
+                        "local": torch.cat([old["local"], row["local"]]),
+                        "down": torch.cat([old["down"], row["down"]]),
+                        "up": torch.cat([old["up"], row["up"]]),
+                    }
+                    break
+        prev.n_facts = max(prev.n_facts, edit.n_facts)
+        prev.n_positions += edit.n_positions
+        prev.n_overlap += edit.n_overlap
+        return prev
 
     # ---------- revocation ----------
 
