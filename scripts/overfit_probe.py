@@ -18,9 +18,22 @@ too) and shows collateral damage (ctrl rises) when the step size is pushed.
 It takes about a minute per method, writes nothing to runs.jsonl and never
 saves a checkpoint. sparse_memory is not supported (use the stream script).
 
+v4 (`--method recombo_chain`, spec/come_v4_recombination_spec.md §4 Test 1 and
+Test 2): the micro-expert basis is frozen and the only trainable quantities are
+the ordered chain programs of the layer's program table. Compare `chain_depth=1`
+(an unordered set of experts) with `chain_depth=2` (the same experts composed in
+order), and `allow_step_scalars=false` (pure recombination) with `true`.
+
     python scripts/overfit_probe.py --method memory_adam --dry-run
     python scripts/overfit_probe.py --method memory_adam --override memory_adam_scope=values
     python scripts/overfit_probe.py --method lora --steps 100
+
+    # v4 Test 1 (C=1 vs C=2, pure recombination vs step scalars)
+    ./run.sh scripts/overfit_probe.py --method recombo_chain \
+        --override enable_program_table=true --override freeze_micro_experts=true \
+        --override chain_depth=1 --override allow_step_scalars=false
+    # v4 Test 2 (learn the chain, then reverse its step order and measure again)
+    ./run.sh scripts/overfit_probe.py --method recombo_chain ... --order-permutation reverse
 """
 from __future__ import annotations
 
@@ -32,13 +45,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch
 
 from backbone import load_backbone
-from continual import fact_loss, make_fact_batch, setup_method
+from continual import (
+    fact_loss,
+    make_fact_batch,
+    program_stats,
+    register_programs,
+    role_batch,
+    set_program_gate,
+    setup_method,
+)
 from data import build_qa_prompt
 from evaluate import eval_qa
 from parallel_mount import load_memory_state_dict, mount_memory
 from runlog import ROOT, base_parser, build_config, load_data, write_result
 
-METHODS = ("full_ft", "lora", "memory_adam", "backbone_ft")
+METHODS = ("full_ft", "lora", "memory_adam", "backbone_ft", "recombo_chain")
 
 
 def eval_context_batch(tok, facts, fewshot, device):
@@ -66,6 +87,22 @@ def main() -> int:
     parser.add_argument("--n-facts", type=int, default=8)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument(
+        "--order-permutation", choices=("none", "reverse", "shuffle"), default="none",
+        help="v4 Test 2: after training, permute the learned chain's step order (same experts, "
+             "same step weights) and measure again -- the causal check that the order is what works",
+    )
+    parser.add_argument(
+        "--live-basis", action="store_true",
+        help="fill the frozen basis' w_up with small noise before measuring, so a dry-run (which mounts "
+             "a zero branch) can actually exercise the write; the starting point is re-measured afterwards",
+    )
+    parser.add_argument(
+        "--gate-open", action="store_true",
+        help="train with the program gate forced open (diagnostic: separates 'the chain cannot fit' "
+             "from 'the threshold gate starves it'); the final numbers are always measured with the "
+             "strict tau gate",
+    )
     args = parser.parse_args()
     cfg = build_config(args)
     if args.dry_run:
@@ -83,9 +120,24 @@ def main() -> int:
         assert ckpt.exists(), f"{ckpt} not found -- run scripts/mount_and_warmup.py first"
         load_memory_state_dict(mounted, torch.load(ckpt, map_location=device)["memory"])
 
+    if args.live_basis:
+        # A freshly mounted branch has w_up = 0, so every frozen expert outputs exactly 0 and no
+        # chain program can change anything: a dry-run would only check the plumbing. Filling the
+        # basis makes the write measurable; the "before" numbers below are measured afterwards.
+        with torch.no_grad():
+            for w in mounted.values():
+                for bank in w.memory.banks:
+                    bank.w_up.weight.normal_(0.0, 0.02)
+        print("[overfit] --live-basis: the frozen basis was seeded with N(0, 0.02) w_up before the "
+              "baseline was measured (diagnostic only; real runs take w_up from the warm-up checkpoint)")
+
     fewshot = protocol["fewshot"][: cfg.n_fewshot]
     facts = protocol["triviaqa_new"][: args.n_facts]
-    bare = make_fact_batch(tok, facts, device)
+    # write in the prompt form the evaluation reads (cfg.write_fewshot): for v4 this also decides
+    # where the program's address key comes from, and an address taken from a prompt the eval never
+    # uses is the most likely reason a program looks "learned but unreadable"
+    write_shots = fewshot if cfg.write_fewshot else None
+    write_batch = make_fact_batch(tok, facts, device, write_shots)
     in_eval_ctx = eval_context_batch(tok, facts, fewshot, device)
     control = protocol["triviaqa_new"][args.n_facts : 2 * args.n_facts]
     ctrl_ctx = eval_context_batch(tok, control, fewshot, device)
@@ -96,13 +148,41 @@ def main() -> int:
     before = f1_now()
     with torch.no_grad():
         ctx0 = fact_loss(model, in_eval_ctx).item()
-        bare0 = fact_loss(model, bare).item()
+        bare0 = fact_loss(model, write_batch).item()
         ctrl0 = fact_loss(model, ctrl_ctx).item()
+
+    registered = None
+    if args.method == "recombo_chain":
+        assert cfg.enable_program_table, "recombo_chain needs --override enable_program_table=true"
+        registered = register_programs(
+            model, mounted, cfg, write_batch, roles=role_batch(tok, facts, write_shots), segment_id=0
+        )
+        for rec in registered:
+            print(
+                f"[overfit:recombo] layer {rec['layer']} entry {rec['entry']} registered: "
+                f"pool={rec['pool_size']} experts, write-time s_max={rec['s_max_write_mean']:.3f} "
+                f"(min {rec['s_max_write_min']:.3f}), gate={rec['gate_at_write_mean']:.3f}, "
+                f"below tau={rec['below_tau_frac'] * 100:.0f}% of {rec['positions']} positions"
+            )
+
     params, opt = setup_method(model, mounted, cfg, args.method)
+    train_gate = "open" if (args.gate_open or cfg.program_gate_mode == "open") and args.method == "recombo_chain" else "strict"
+    set_program_gate(mounted, train_gate)
     scope = f" scope={cfg.memory_adam_scope}" if args.method == "memory_adam" else ""
+    extra = ""
+    if args.method == "recombo_chain":
+        C_prog = next(w.memory.program_table.C for w in mounted.values() if w.memory.program_table)
+        extra = (
+            f" Cbase={cfg.chain_depth} Cprog={C_prog} k={cfg.program_k_per_step}"
+            f" pool={cfg.program_candidate_pool} mode={cfg.reordering_mode}"
+            f" tau={cfg.program_routing_threshold} step_scalars={cfg.allow_step_scalars}"
+            f" freeze={cfg.freeze_micro_experts} granularity={cfg.program_granularity} gate={train_gate}"
+        )
+    n_trainable = sum(p.numel() for p in params)
+    size = f"{n_trainable / 1e6:.2f}M" if n_trainable >= 1e6 else f"{n_trainable / 1e3:.1f}K"
     print(
         f"[overfit:{args.method}{scope}] {len(facts)} facts, {args.steps} steps, "
-        f"trainable={sum(p.numel() for p in params) / 1e6:.2f}M"
+        f"trainable={size}{extra}"
     )
     print(
         f"[overfit] step   0  loss(bare)={bare0:.3f}  loss(eval ctx)={ctx0:.3f}  loss(ctrl)={ctrl0:.3f}  "
@@ -112,7 +192,7 @@ def main() -> int:
     curve = []
     for step in range(1, args.steps + 1):
         opt.zero_grad(set_to_none=True)
-        loss = fact_loss(model, bare)
+        loss = fact_loss(model, write_batch)
         loss.backward()
         if args.method != "sparse_memory":
             torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
@@ -130,10 +210,94 @@ def main() -> int:
                 f"F1={cur['f1']:.1f}  tok={cur['gen_tokens_mean']:.1f}"
             )
 
+    tables = [w.memory.program_table for w in mounted.values() if w.memory.program_table is not None]
+    trained_open = None
+    if args.method == "recombo_chain" and train_gate != "strict":
+        with torch.no_grad():
+            trained_open = {"f1": f1_now()["f1"], "loss_eval_ctx": fact_loss(model, in_eval_ctx).item()}
+    set_program_gate(mounted, "strict")  # everything below is the deployed rule
+
     after = f1_now()
-    print(f"[overfit] F1 on the {len(facts)} trained facts: {before['f1']:.1f} -> {after['f1']:.1f}")
+    print(f"[overfit] F1 on the {len(facts)} trained facts: {before['f1']:.1f} -> {after['f1']:.1f} (strict gate)")
+    if trained_open is not None:
+        print(
+            f"[overfit] same chain with the gate left open: F1={trained_open['f1']:.1f} "
+            f"loss(eval ctx)={trained_open['loss_eval_ctx']:.3f} (strict {after['f1']:.1f})"
+        )
     for b, a, f in zip(before["samples"], after["samples"], facts):
         print(f"[overfit]   gold={f['answers'][0]!a}  before={b['raw']!a}  after={a['raw']!a}  ids={a['ids']}")
+
+    # ---------- v4 Test 2: order causality ----------
+    permuted = None
+    if args.method == "recombo_chain" and args.order_permutation != "none":
+        with torch.no_grad():
+            loss_before_perm = fact_loss(model, in_eval_ctx).item()
+            # what the programs are worth at all, to weigh the order effect against it
+            for t in tables:
+                t.enabled = False
+            loss_no_program = fact_loss(model, in_eval_ctx).item()
+            for t in tables:
+                t.enabled = True
+        applied = [t.order_permutation(args.order_permutation, seed=cfg.seed) for t in tables]
+        perm_f1 = f1_now()
+        with torch.no_grad():
+            loss_after_perm = fact_loss(model, in_eval_ctx).item()
+        for t, perm in zip(tables, applied):
+            t.restore_order(perm)
+        order_effect = abs(loss_after_perm - loss_before_perm)
+        program_effect = abs(loss_no_program - loss_before_perm)
+        permuted = {
+            "mode": args.order_permutation,
+            "applied": applied,
+            "f1_before": after["f1"],
+            "f1_after": perm_f1["f1"],
+            "loss_eval_ctx_before": loss_before_perm,
+            "loss_eval_ctx_after": loss_after_perm,
+            "loss_eval_ctx_programs_off": loss_no_program,
+            "order_effect": order_effect,
+            "program_effect": program_effect,
+            "order_effect_over_program_effect": order_effect / program_effect if program_effect > 0 else None,
+            "chain_diagnostics": [t.chain_diagnostics() for t in tables],
+            "samples_after": perm_f1["samples"],
+        }
+        print(
+            f"[overfit:permute:{args.order_permutation}] F1 {after['f1']:.1f} -> {perm_f1['f1']:.1f}   "
+            f"loss(eval ctx) {loss_before_perm:.5f} -> {loss_after_perm:.5f}   "
+            f"(same experts, same step weights, step order permuted)"
+        )
+        print(
+            f"[overfit:permute:{args.order_permutation}] order effect {order_effect:.3e} vs the programs' "
+            f"total effect {program_effect:.3e} (ratio "
+            f"{order_effect / program_effect if program_effect > 0 else float('nan'):.3f}); "
+            f"loss with the programs switched off {loss_no_program:.5f}"
+        )
+        for i, diag in enumerate(permuted["chain_diagnostics"]):
+            for d in diag:
+                print(
+                    f"[overfit:permute]   layer #{i} entry {d['entry']}: step-to-step selected-expert "
+                    f"overlap {[round(x, 2) for x in d['selected_overlap_jaccard']]}, "
+                    f"mean |w_t - w_0| {[f'{x:.4f}' for x in d['mean_abs_weight_gap_vs_step0']]}"
+                    + ("  <- steps are identical, the order cannot matter" if d["steps_degenerate"] else "")
+                )
+        for a, f in zip(perm_f1["samples"], facts):
+            print(f"[overfit:permute]   gold={f['answers'][0]!a}  permuted={a['raw']!a}")
+        # the restored chain must read exactly like the un-permuted one
+        with torch.no_grad():
+            restored = fact_loss(model, in_eval_ctx).item()
+        assert abs(restored - loss_before_perm) < 1e-6, (
+            f"restore_order did not undo the permutation ({restored} vs {loss_before_perm})"
+        )
+
+    stats = program_stats(mounted) if args.method == "recombo_chain" else None
+    if stats:
+        for st in stats:
+            print(
+                f"[overfit:recombo] layer {st['layer']} table: entries={st['entries']} C={st['chain_depth']} "
+                f"k={st['k_per_step']} pool={st['candidate_pool']} trainable={st['trainable_params']} "
+                f"| last forward s_max mean={st.get('last_s_max_mean', float('nan')):.3f} "
+                f"hit={st.get('last_hit_frac', 0.0) * 100:.0f}% "
+                f"gate={st.get('last_gate_mean', float('nan')):.3f}"
+            )
 
     write_result(
         {
@@ -151,6 +315,12 @@ def main() -> int:
             "curve": curve,
             "samples_before": before["samples"],
             "samples_after": after["samples"],
+            "live_basis": bool(args.live_basis),
+            "train_gate": train_gate if args.method == "recombo_chain" else None,
+            "trained_open": trained_open,
+            "programs_registered": registered,
+            "program_stats": stats,
+            "order_permutation": permuted,
             "config": cfg.to_dict(),
         },
         args.dry_run,

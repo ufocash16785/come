@@ -23,9 +23,14 @@ from backbone import TokenizerAdapter
 from config import Config
 from data import build_qa_prompt
 from parallel_mount import ParallelMemoryFFN, decoder_layers
+from program_table import candidate_pool_from_scores
 
-UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft", "sparse_adam")
+UPDATE_METHODS = ("full_ft", "lora", "sparse_memory", "memory_adam", "backbone_ft", "sparse_adam", "recombo_chain")
 SPARSE_METHODS = ("sparse_memory", "sparse_adam")
+# recombo_chain (spec/come_v4_recombination_spec.md §2) is the v4 write: the micro-expert
+# basis stays frozen and the write only learns an ordered chain over frozen experts, stored as
+# an entry of the layer's program table. Nothing is overwritten, so revoking a segment is
+# deleting its entries instead of subtracting a weight delta.
 # sparse_adam is the sparse_memory write rule with AdamW in place of plain SGD: per batch only the
 # top-t TF-IDF slots receive a gradient, and the optimizer state is rebuilt for every batch (see
 # build_optimizer) so Adam momentum from an earlier batch cannot keep moving slots that this batch masked.
@@ -372,6 +377,34 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
         for p in params:
             p.requires_grad_(True)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_memory_adam, weight_decay=0.0)
+    elif method == "recombo_chain":
+        # v4: the basis is locked, only the chain programs are written
+        for w in mounted.values():
+            mem = w.memory
+            assert mem.program_table is not None, (
+                "recombo_chain needs enable_program_table=true in the config"
+            )
+            mem.freeze_micro_experts()
+            mem.assert_micro_experts_frozen()
+            # the blanket requires_grad_(False) above also hit the table: re-open only
+            # what a write may learn (chain weights, step scales, step encodings) and keep
+            # the address keys and the expert ids frozen
+            table = mem.program_table
+            for lst in (table.logits, table.step_scales, table.step_pos):
+                for p in lst:
+                    p.requires_grad_(True)
+            for lst in (table.keys, table.slot_ids):
+                for p in lst:
+                    p.requires_grad_(False)
+        params = [p for w in mounted.values() for p in w.memory.program_table.parameters() if p.requires_grad]
+        if not cfg.freeze_micro_experts:  # contrast arm: the write may also move the basis
+            for w in mounted.values():
+                for bank in w.memory.banks:
+                    for emb in (bank.w_up, bank.w_down):
+                        emb.weight.requires_grad_(True)
+                        params.append(emb.weight)
+        assert params, "recombo_chain has no trainable parameters yet -- call register_programs first"
+        opt = torch.optim.AdamW(params, lr=cfg.update_lr_program, weight_decay=0.0)
     else:  # sparse_memory / sparse_adam: slot values only; keys, biases and query projections stay frozen
         params = []
         for w in mounted.values():
@@ -381,3 +414,134 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
                     params.append(emb.weight)
         opt = build_optimizer(params, cfg, method)
     return params, opt
+
+
+# ---------- v4: threshold-triggered chain programs ----------
+
+def set_program_gate(mounted: Dict[int, ParallelMemoryFFN], mode: str) -> None:
+    """`strict` = the tau gate decides (the deployed rule, and what the unit tests
+    of "zero output below tau" check). `open` = every entry fires where it is the
+    nearest address; used only while writing, so a small gate at the write
+    positions cannot starve the chain of gradient."""
+    assert mode in {"strict", "open"}, mode
+    for w in mounted.values():
+        if w.memory.program_table is not None:
+            w.memory.program_table.gate_mode = mode
+
+
+@torch.no_grad()
+def register_programs(
+    model,
+    mounted: Dict[int, ParallelMemoryFFN],
+    cfg: Config,
+    batch: Dict[str, torch.Tensor],
+    roles: Optional[torch.Tensor] = None,
+    segment_id: int = 0,
+) -> List[dict]:
+    """Create the chain-program entr(y/ies) a write batch is going to learn
+    (spec/come_v4_recombination_spec.md §2.3). `program_granularity=per_batch`
+    registers one entry for the whole batch, `per_fact` one entry per fact.
+
+    One no-grad forward supplies both ingredients: the address query of the write
+    positions (the layer's own step-0 query, so an entry's key lives in the same
+    space as the queries it will be matched against) and the frozen experts the
+    batch actually fires (mean sigmoid activation), which seed the candidate pool
+    every chain step chooses from. The *order* is what the update loop then learns.
+
+    Returns one info dict per (layer, entry) with the write-time similarity, so a
+    program that can never fire at its own write positions is visible immediately.
+    """
+    assert cfg.enable_program_table, "--method recombo_chain requires enable_program_table=true"
+    for w in mounted.values():
+        assert w.memory.program_table is not None, "layer has no program table (enable_program_table=false)"
+        w.capture_x = True
+    try:
+        model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+    finally:
+        for w in mounted.values():
+            w.capture_x = False
+
+    keep = batch["attention_mask"].bool().cpu()
+    if cfg.program_address_positions == "qa" and roles is not None:
+        keep = keep & write_position_mask(roles).squeeze(-1)
+
+    info: List[dict] = []
+    for idx, w in mounted.items():
+        mem = w.memory
+        table = mem.program_table
+        x = w._last_x.detach()  # [B, T, d] float32, the branch input of the capture pass
+        q = mem._step_queries[0].detach()  # [B, T, h, d_q] from the same pass
+        kb = keep.to(x.device)
+        batch_size, _, d_q = x.shape[0], x.shape[1], q.shape[-1]
+        qf = q.reshape(batch_size, x.shape[1], -1, d_q).mean(2)  # per-position address [B,T,d_q]
+        groups = []  # (positions [n,d], position addresses [n,d_q], n_facts)
+        if cfg.program_granularity == "per_fact":
+            for b in range(batch_size):
+                if not bool(kb[b].any()):
+                    continue
+                groups.append((x[b][kb[b]], torch.nn.functional.normalize(qf[b][kb[b]], dim=-1), 1))
+        else:
+            flat = kb.reshape(-1)
+            if not bool(flat.any()):
+                continue
+            groups.append(
+                (
+                    x.reshape(-1, x.shape[-1])[flat],
+                    torch.nn.functional.normalize(qf.reshape(-1, d_q)[flat], dim=-1),
+                    batch_size,
+                )
+            )
+        for pos_x, pos_addr, n_facts in groups:
+            address = torch.nn.functional.normalize(pos_addr.mean(0), dim=-1)
+            if cfg.program_pool_init == "random":
+                g = torch.Generator().manual_seed(cfg.seed + len(table))
+                pool = torch.randperm(mem.total_experts, generator=g)[: table.P].sort().values
+            else:
+                pool = candidate_pool_from_scores(mem.activation_scores(pos_x), table.P)
+            pool = pool.to(pos_x.device)
+            entry = table.add_program(
+                address=address,
+                slot_ids=pool.unsqueeze(0).repeat(table.C, 1),
+                segment_id=segment_id,
+                n_facts=n_facts,
+            )
+            sims = table.similarity(pos_addr)[:, entry]  # each write position vs its own entry
+            gate = torch.sigmoid(table.kappa * (sims - table.tau))
+            info.append(
+                {
+                    "layer": idx,
+                    "entry": entry,
+                    "segment": segment_id,
+                    "n_facts": n_facts,
+                    "positions": int(pos_addr.shape[0]),
+                    "pool_size": int(pool.numel()),
+                    "pool": pool.tolist(),
+                    "s_max_write_min": float(sims.min()),
+                    "s_max_write_mean": float(sims.mean()),
+                    "gate_at_write_mean": float(gate.mean()),
+                    "below_tau_frac": float((sims < table.tau).float().mean()),
+                }
+            )
+    return info
+
+
+def program_stats(mounted: Dict[int, ParallelMemoryFFN]) -> List[dict]:
+    """One dict per mounted layer: table configuration plus the gate statistics of
+    the most recent forward (how many positions fired, how similar they were)."""
+    out = []
+    for idx, w in mounted.items():
+        table = w.memory.program_table
+        if table is None:
+            continue
+        stats = table.to_dict()
+        stats["layer"] = idx
+        last = table.last or {}
+        if "s_max" in last:
+            stats["last_s_max_mean"] = float(last["s_max"].float().mean())
+            stats["last_s_max_max"] = float(last["s_max"].float().max())
+            stats["last_hit_frac"] = last.get("hit_frac", 0.0)
+            stats["last_programs_used"] = last.get("programs_used", 0)
+            if "gate" in last:
+                stats["last_gate_mean"] = float(last["gate"].float().mean())
+        out.append(stats)
+    return out

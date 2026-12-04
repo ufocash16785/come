@@ -1,0 +1,47 @@
+# CoME v4 ReCo-PEER (spec/come_v4_recombination_spec.md): same backbone, mount
+# point and data protocol as v3, but the micro-expert basis is frozen and new
+# knowledge is written into threshold-triggered *ordered chain programs*.
+#
+# The base chain stays at C=1 on purpose: checkpoints/qwen05b_base_warmup.pt has
+# per-step key tables for C=1 only, and keeping it fixed means the frozen basis is
+# identical across the program-chain-depth comparison (`program_chain_depth`).
+run_id: qwen05b_base            # same warm-up checkpoint as v3
+backbone_name: Qwen/Qwen2.5-0.5B
+backbone_dtype: bfloat16
+mount_layer_indices: [12]
+
+bank_grid_sides: [256]         # 65536 frozen micro-experts
+chain_depth: 1                 # base chain (must match the warm-up checkpoint)
+n_retrieval_heads: 4
+total_active_neurons: 32       # base top-k per step = 32 / (C*h) = 8
+query_dim: 256
+query_norm_type: batchnorm
+
+# --- v4 ---
+enable_program_table: true
+freeze_micro_experts: true     # main arm; `false` is the contrast arm
+program_chain_depth: 2         # C of the *program* chain: 1 (unordered) vs 2+ (ordered)
+k_per_step: 8                  # frozen experts per program step (iso-compute with the base)
+program_candidate_pool: 16     # candidates a step chooses from
+reordering_mode: discrete_ste   # discrete_ste | soft_topk_chain | permutation_pair
+program_routing_threshold: 0.75
+program_gate_mode: strict      # strict = the tau gate decides (deployed rule)
+program_granularity: per_batch  # per_batch | per_fact
+allow_step_scalars: false      # false = pure recombination (Test 1 ablation)
+basis_init_mode: warmup_pool
+program_address_positions: qa
+update_lr_program: 0.05
+program_max_entries: 512
+# write in the prompt form the evaluation reads: the program's address key c_m is taken from the
+# write batch, so a bare-prompt address does not match a 5-shot read (measured on the dry run:
+# write-time s_max 0.55, eval hit rate 24%)
+write_fewshot: true
+
+seq_len: 512
+micro_batch_size: 8
+grad_accum_steps: 2
+warmup_steps: 3000
+warmup_lr: 1.0e-3
+log_interval: 200
+val_batches: 16
+eval_batch_size: 64

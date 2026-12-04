@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from config import Config
+from program_table import ChainProgramTable
 from routing_utils import QueryNorm, causal_window_mean
 
 
@@ -179,6 +180,19 @@ class DynamicCoEPEERLayer(nn.Module):
                 nn.Linear(cfg.n_shared_neurons, cfg.d_model),
             )
 
+        # v4 ReCo-PEER: the frozen basis is read-only, new knowledge is written into
+        # ordered chain programs mounted next to it (spec/come_v4_recombination_spec.md).
+        # The table starts empty, so a layer without entries is the v3 layer exactly.
+        assert cfg.basis_init_mode == "warmup_pool", (
+            f"basis_init_mode={cfg.basis_init_mode} is not implemented yet: v4 starts from "
+            "the warmed-up pool (Test 1 gates whether ffn_svd_split / hybrid_ortho is needed)"
+        )
+        self.program_table: Optional[ChainProgramTable] = (
+            ChainProgramTable(cfg, cfg.d_model) if cfg.enable_program_table else None
+        )
+        if cfg.freeze_micro_experts:
+            self.freeze_micro_experts()
+
         if cfg.residual_scale_mode == "inv_sqrt_c":
             self.register_buffer(
                 "_gamma", torch.full((self.C,), cfg.residual_lambda / math.sqrt(self.C))
@@ -207,6 +221,64 @@ class DynamicCoEPEERLayer(nn.Module):
     @property
     def total_experts(self) -> int:
         return sum(b.n_experts for b in self.banks)
+
+    # ---------- v4: frozen basis helpers ----------
+
+    def freeze_micro_experts(self) -> int:
+        """Lock every micro-expert's w_down / w_up (spec §2.1). Returns the
+        number of tensors frozen. Everything else (query projections, keys,
+        bank biases) keeps whatever flag it had."""
+        n = 0
+        for bank in self.banks:
+            for emb in (bank.w_down, bank.w_up):
+                emb.weight.requires_grad_(False)
+                n += 1
+        return n
+
+    def micro_experts_frozen(self) -> bool:
+        return not any(emb.weight.requires_grad for b in self.banks for emb in (b.w_down, b.w_up))
+
+    def assert_micro_experts_frozen(self) -> None:
+        assert self.micro_experts_frozen(), (
+            "freeze_micro_experts=true but some w_down/w_up still require grad; "
+            "re-apply layer.freeze_micro_experts() after loading a checkpoint"
+        )
+
+    def expert_offsets(self) -> List[int]:
+        out, running = [], 0
+        for bank in self.banks:
+            out.append(running)
+            running += bank.n_experts
+        return out
+
+    def gather_experts(self, ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Rows of (w_down, w_up) for global expert ids [..] -> ([.., d], [.., d]).
+
+        Built with masked additions instead of index_put_, so it stays
+        differentiable when the experts are NOT frozen (the
+        freeze_micro_experts=false contrast arm).
+        """
+        ids = ids.to(torch.long)
+        w = self.banks[0].w_down.weight
+        down = torch.zeros(*ids.shape, self.d_model, dtype=w.dtype, device=w.device)
+        up = torch.zeros_like(down)
+        for bank, offset in zip(self.banks, self.expert_offsets()):
+            mask = ((ids >= offset) & (ids < offset + bank.n_experts)).unsqueeze(-1)
+            if not bool(mask.any()):
+                continue
+            local = (ids - offset).clamp(0, bank.n_experts - 1)
+            down = down + torch.where(mask, bank.w_down(local), torch.zeros_like(down))
+            up = up + torch.where(mask, bank.w_up(local), torch.zeros_like(up))
+        return down, up
+
+    @torch.no_grad()
+    def activation_scores(self, x_flat: torch.Tensor) -> torch.Tensor:
+        """Mean sigma(u_j . x) over the rows of `x_flat` [n, d], for every expert
+        in the pool. Which frozen experts the write batch actually fires is what
+        a program's candidate set is seeded from (§2.2)."""
+        x = x_flat.to(self.banks[0].w_down.weight.dtype)
+        out = [torch.sigmoid(x @ bank.w_down.weight.t()).mean(0) for bank in self.banks]
+        return torch.cat(out)
 
     def _compute_query(self, x: torch.Tensor, step_t: int) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.window > 1 or self.alpha > 0:
@@ -363,7 +435,12 @@ class DynamicCoEPEERLayer(nn.Module):
         """Sum of the C chain-step deltas, *without* the input added back.
         This is what a parallel mount adds next to the original FFN: with
         every Bank's w_up at zero it is exactly 0 (no `(x + 0) - x`
-        round-trip), so the mount-time identity holds bit-for-bit."""
+        round-trip), so the mount-time identity holds bit-for-bit.
+
+        v4: the ordered chain programs of `program_table` are added on top of
+        the frozen basis output. A position below the similarity threshold
+        contributes exactly 0, so with no entry firing the result is bit-for-bit
+        the v3 result."""
         self._step_indices = []
         self._last_bank_ids = []
         self._step_weights = []
@@ -377,6 +454,10 @@ class DynamicCoEPEERLayer(nn.Module):
             else:
                 delta = self._step_compute(basis, t)
             acc = acc + delta
+        if self.program_table is not None and len(self.program_table) and self._step_queries:
+            # the step-0 query of the frozen router doubles as the address query
+            q_addr = self._step_queries[0].mean(dim=2)  # [B, T, d_q]
+            acc = acc + self.program_table(x, q_addr, self.gather_experts)
         return acc
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

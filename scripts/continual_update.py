@@ -43,6 +43,9 @@ from continual import (
     replay_backward,
     make_silence_hook,
     role_batch,
+    register_programs,
+    program_stats,
+    set_program_gate,
     setup_method,
     silenced_prompt_tokens,
     stream_document_frequency,
@@ -182,9 +185,23 @@ def main() -> int:
             df = background_document_frequency(model, mounted, bg_batches, device)
             print(f"[stage3:{args.method}] background document frequency over {n_bg} batches")
 
-    params, opt = setup_method(model, mounted, cfg, args.method)
-    n_trainable = sum(p.numel() for p in params)
-    print(f"[stage3:{args.method}] trainable params={n_trainable / 1e6:.2f}M")
+    if args.method == "recombo_chain":
+        # v4: the program entries are created per write batch, and the trainable
+        # parameter list changes with them, so the optimizer is built inside the loop.
+        params, opt = [], None
+        n_trainable = 0
+        set_program_gate(mounted, "open" if cfg.program_gate_mode == "open" else "strict")
+        print(
+            f"[stage3:{args.method}] v4 ReCo-PEER: freeze_micro_experts={cfg.freeze_micro_experts} "
+            f"C={cfg.chain_depth} k={cfg.program_k_per_step} pool={cfg.program_candidate_pool} "
+            f"mode={cfg.reordering_mode} tau={cfg.program_routing_threshold} "
+            f"granularity={cfg.program_granularity} step_scalars={cfg.allow_step_scalars} "
+            f"gate={cfg.program_gate_mode}"
+        )
+    else:
+        params, opt = setup_method(model, mounted, cfg, args.method)
+        n_trainable = sum(p.numel() for p in params)
+        print(f"[stage3:{args.method}] trainable params={n_trainable / 1e6:.2f}M")
 
     facts = protocol["triviaqa_new"]
     write_shots = protocol["fewshot"][: cfg.n_fewshot] if cfg.write_fewshot else None
@@ -293,7 +310,7 @@ def main() -> int:
 
     for start in range(0, len(facts), cfg.fact_batch_size):
         seg = segment_of(start, fact_edges)
-        if args.revoke_segment is not None:
+        if args.revoke_segment is not None and args.method != "recombo_chain":
             if start == fact_edges[args.revoke_segment] and snap_a is None:
                 snap_a = snapshot_params(params)  # weights just before the segment
             if start == fact_edges[args.revoke_segment + 1] and snap_b is None:
@@ -303,13 +320,34 @@ def main() -> int:
         fact_chunk = facts[start : start + cfg.fact_batch_size]
         per_fact = mixed_shots(write_shots, start, len(fact_chunk)) if cfg.write_shots_mix else None
         batch = make_fact_batch(tok, fact_chunk, device, write_shots, per_fact)
+        roles = (
+            role_batch(tok, fact_chunk, write_shots, per_fact)
+            if cfg.write_positions in ("qa", "qa_gated") or args.method == "recombo_chain"
+            else None
+        )
         if cfg.write_positions in ("qa", "qa_gated"):
-            mask = write_position_mask(role_batch(tok, fact_chunk, write_shots, per_fact)).to(device)
+            mask = write_position_mask(roles).to(device)
             for w in mounted.values():
                 if cfg.write_positions == "qa":
                     w.grad_mask = mask
                 else:
                     w.read_mask = mask.float()
+        if args.method == "recombo_chain":
+            # one entry per batch (or per fact): the address and the frozen candidate pool
+            # come from this batch, then only the chain order is learnt below
+            new_entries = register_programs(model, mounted, cfg, batch, roles=roles, segment_id=seg)
+            params, opt = setup_method(model, mounted, cfg, args.method)
+            if start == 0:
+                n_trainable = sum(p.numel() for p in params)
+                print(f"[stage3:{args.method}] trainable params per entry={n_trainable / 1e3:.1f}K")
+            if start % (cfg.fact_batch_size * 50) == 0:
+                first = new_entries[0] if new_entries else {}
+                print(
+                    f"[stage3:{args.method}] facts={start} programs/entry: {len(new_entries)} "
+                    f"write s_max={first.get('s_max_write_mean', float('nan')):.3f} "
+                    f"gate={first.get('gate_at_write_mean', float('nan')):.3f} "
+                    f"below tau={first.get('below_tau_frac', 0.0) * 100:.0f}%"
+                )
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         slots = {}
@@ -358,7 +396,7 @@ def main() -> int:
             record(seen, loss_val, final=False)
             next_eval += cfg.eval_every_facts
 
-    if args.revoke_segment is not None and snap_b is None:
+    if args.revoke_segment is not None and snap_b is None and args.method != "recombo_chain":
         snap_b = snapshot_params(params)  # the revoked segment was the last one
     final = record(len(facts), loss_val, final=True)
     slots_touched = {str(k): int(v.sum()) for k, v in touched.items()} if args.method in SPARSE_METHODS else None
@@ -386,6 +424,7 @@ def main() -> int:
             "final": {k: v for k, v in fin.items() if k != "metrics"},
             "curve": crv,
             "slots_touched": slots_touched,
+            "program_stats": program_stats(mounted) if args.method == "recombo_chain" else None,
             "data_manifest": protocol["_manifest"]["files"],
             "config": cfg.to_dict(),
             "segments": {"edges": fact_edges, "skip": args.skip_segment, "revoke": args.revoke_segment, **extra},
@@ -395,11 +434,25 @@ def main() -> int:
     print(f"[stage3] wrote {path}")
 
     if args.revoke_segment is not None:
-        info = subtract_segment_delta(params, snap_a, snap_b)
-        print(
-            f"[stage3:{args.method}] revoked segment {args.revoke_segment} by weight subtraction: "
-            f"{info['nonzero']}/{info['numel']} elements differ, delta L2 {info['l2']:.4g}"
-        )
+        if args.method == "recombo_chain":
+            # v4: revocation is deletion, not weight subtraction -- the basis and every
+            # other entry were never overwritten, so nothing needs to be undone
+            set_program_gate(mounted, "strict")
+            removed = {str(idx): w.memory.program_table.remove_program(args.revoke_segment)
+                       for idx, w in mounted.items()}
+            info = {"removed_entries": removed}
+            print(
+                f"[stage3:{args.method}] revoked segment {args.revoke_segment} by deleting its "
+                f"program entries: {removed}"
+            )
+        else:
+            if snap_b is None:
+                snap_b = snapshot_params(params)  # the revoked segment was the last one
+            info = subtract_segment_delta(params, snap_a, snap_b)
+            print(
+                f"[stage3:{args.method}] revoked segment {args.revoke_segment} by weight subtraction: "
+                f"{info['nonzero']}/{info['numel']} elements differ, delta L2 {info['l2']:.4g}"
+            )
         n_before = len(curve)
         revoked = record(len(facts), float("nan"), final=True)
         path = write_result(result(f"{run_id}_revoked", revoked, curve[n_before:], {"revoke_info": info}), args.dry_run)

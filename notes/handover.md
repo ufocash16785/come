@@ -4,7 +4,7 @@
 |---|---|
 | 專案 | CoME（Chain of Micro Experts） |
 | repo | `github.com/ufocash16785/come`（main） |
-| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 84 個通過；換機接手請先讀 §13.4） |
+| 文件日期 | 2026-12-02 白天（夜間第二批實驗後更新；測試 110 個通過（v4）；換機接手請先讀 §13.4） |
 | 取代 | 先前的 `coe_peer_poc_spec` v1.2 與 `coe_peer_v2_dynamic_spec` v2.0 的實驗設計；兩份 spec 中**仍在使用**的參數定義已併入本文，已淘汰的部分見 §11 |
 | 搭配文件 | `spec/come_spec_v3.md`（實驗規格，規範性）；本文（交接、定義、狀態、已知問題） |
 
@@ -1465,6 +1465,80 @@ git pull    # 先確認 scripts/diagnose_branch.py 沒有本地修改
 | 只有 `cold=facts,silence` 達 L1 | 兩個機制都要 | 兩者都做進寫入 |
 
 限制：K3 的 QA 評測讀取靜音、GSM8K 不靜音（真實輸入沒有「範例位置」的標記，這是 gated 設計的前提，記在結論裡）。
+
+---
+
+### 9.v v4 ReCo-PEER：凍結微專家基底 ＋ 有序鏈式重組（2026-12-04；110 passed；只做過 dry-run）
+
+規格：`spec/come_v4_recombination_spec.md`（v3 的定位問題與 v4 機制都在裡面）。分支 `v4-recombo`，**main 沒有動**；`checkpoints/qwen05b_base_warmup.pt` 與 `data/manifest.json` 都沒有碰。
+
+**做了什麼**
+
+| 檔案 | 內容 |
+|---|---|
+| `src/config.py` | v4 可調變數與合法性檢查（`freeze_micro_experts`、`chain_depth`／`program_chain_depth`、`k_per_step`、`reordering_mode`、`program_routing_threshold`、`program_granularity`、`allow_step_scalars`、`basis_init_mode`，加上 `program_candidate_pool`／`program_gate_mode`／`update_lr_program`／`use_step_encoding`／`program_pool_init`／`program_address_positions`／`program_max_entries`）。**預設全部維持 v3 行為**（`enable_program_table=false`、`freeze_micro_experts=false`），所以 v3 的 run 逐位不變 |
+| `src/program_table.py`（新） | 門檻觸發的鏈式程式表：每筆條目存定址鍵 `c_m`（正規化查詢均值）與有序鏈參數（每步一組凍結專家 id ＋ 混合權重）。`discrete_ste`（硬 top-k、直通梯度）／`soft_topk_chain`（全池軟權重）／`permutation_pair`（兩顆專家、每步選一顆）。`s_max < τ` 時輸出嚴格為 0；`remove_program(segment_id)` 以刪條目撤銷；`order_permutation`／`restore_order` 給 Test 2；`chain_diagnostics()` 報告各步是否退化 |
+| `src/dynamic_bank_pool.py` | 支援 C≥2 的非交換序列複合（原本 `inner_residual` 已有，這次把程式鏈也接上去）、`freeze_micro_experts()`（鎖死所有 `w_down`／`w_up`）、`gather_experts()`（可微，供 `freeze=false` 對照臂）、`activation_scores()`（用寫入批次的平均激活挑候選池） |
+| `src/parallel_mount.py` | `capture_x`（取分支輸入給定址用）、快照／還原含程式條目（v3 checkpoint 仍可載入，空表不產生任何 key） |
+| `src/continual.py` | `--method recombo_chain`；`register_programs()`（每批或每筆事實建條目）、`set_program_gate()`、`program_stats()` |
+| `scripts/overfit_probe.py` | `--method recombo_chain`、`--order-permutation reverse\|shuffle`（Test 2）、`--gate-open`、`--live-basis`（dry-run 用，見下）、寫入時印出 write-time `s_max`／gate／below-tau 比例 |
+| `scripts/continual_update.py` | `recombo_chain` 的串流寫入，`--revoke-segment` 改成「刪除該段條目」 |
+| `configs/qwen05b_4090_v4.yaml` | v4 基準設定（基底鏈維持 C=1 以配合暖身 checkpoint，程式鏈 C=2） |
+
+**單元測試（`tests/test_program_table.py`，22 個；全套 110 passed）**——規格要求的四個不變量都是逐位元級別的斷言：
+
+1. `freeze_micro_experts=true` ⇒ 每個 `w_down`／`w_up` 的梯度是 `None` 或全 0，同時程式 logits 的梯度非 0（否則是空測試）。
+2. `C≥2` 且同一組專家 ⇒ `(A→B)` 與 `(B→A)` 的輸出張量不同；`order_permutation` 可逆且改變讀出。
+3. `s_max < τ` ⇒ 掛表後與未掛表**逐位元相同**（表在門檻下完全不參與）。
+4. `remove_program` 後 ⇒ 與「從未寫入該條目」**逐位元相同**（另外測試只刪指定 segment）。
+   另有：`setup_method` 只收程式參數、快照 roundtrip、**v3 checkpoint 可載入 v4 層**、非法設定被拒。
+
+**dry-run 狀態（開發機 CPU/CUDA 小模型）**：`overfit_probe --method recombo_chain`（含 `--order-permutation reverse`）、`continual_update --method recombo_chain --revoke-segment 1`、以及 v3 的 `memory_adam` 兩支都跑通。**真實 checkpoint／真實資料尚未跑過。**
+
+**兩個必須知道的 dry-run 觀察（會影響 Test 1／2 判讀）**
+
+1. **全新掛載的分支 `w_up=0`**，所以所有凍結專家的輸出恰為 0，程式鏈不可能改變任何東西；dry-run 因此只驗證管線。要看寫入是否真的生效，加 `--live-basis`（把 `w_up` 填 N(0,0.02)，並在填完後才量基準）。加 `--live-basis` 後 loss 確實下降（5.596→5.517），證明梯度路徑是通的。
+2. **鏈步會退化**：小模型上兩步選到同一組專家、權重差 ≈0.001，反轉順序的 loss 差只有 5e-7（相對程式總效果 8e-2，比值 ≈0）。原因是順序效果是增量的**二階**量，增量小就幾乎沒有訊號。真實暖身基底（`w_up` 已訓練、增量大得多）才會是真正的測試；probe 現在會直接印出 `order effect / program effect` 與各步的 overlap／權重差，所以就算 Test 2 是負面結果也能判讀成「鏈退化成無序集合」而不是「程式沒作用」。
+3. **定址鍵要取評測會讀的那個提示形式**：`write_fewshot=false`（裸寫入）時，`c_m` 來自裸提示、評測卻是 5-shot，dry-run 上 write-time `s_max` 只有 0.55、eval 時命中率掉到 24%。v4 設定檔因此開 `write_fewshot: true`；probe 的寫入批次也照 `cfg.write_fewshot` 走。
+
+**4090 第一階段：Test 1（表達力極限）與 Test 2（順序因果性）**——每支約 1–2 分鐘，六支合計約 6–12 分鐘。**先在這裡把判讀寫死，再跑。**
+
+```
+# Test 1，四格（8 題、100 步、凍結基底）：A C=1 無步長／B C=2 純重組／C C=2 可調步長／D C=4 純重組
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override program_chain_depth=1 --override allow_step_scalars=false
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override program_chain_depth=2 --override allow_step_scalars=false
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override program_chain_depth=2 --override allow_step_scalars=true
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override program_chain_depth=4 --override allow_step_scalars=false
+
+# Test 2：挑 Test 1 最好的那一格，加 --order-permutation reverse（同一組專家、同一組步權重，只反轉順序）
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override program_chain_depth=<BEST> --override allow_step_scalars=<BEST> --order-permutation reverse
+# 若 Test 2 的 order effect 為 0（鏈退化），先加這兩支再判讀，不要直接判死
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override program_chain_depth=2 --override use_step_encoding=true --override allow_step_scalars=true \
+    --order-permutation reverse
+./run.sh scripts/overfit_probe.py --method recombo_chain --config configs/qwen05b_4090_v4.yaml \
+    --override reordering_mode=permutation_pair --override k_per_step=1 --override program_candidate_pool=2 \
+    --order-permutation reverse
+```
+
+事先訂定的判讀（事後不改）：
+
+| 觀察 | 判讀 | 下一步 |
+|---|---|---|
+| B 的 `loss(eval ctx)` 明顯低於 A，且 F1 拉起來；A 幾乎不動 | **純重組過關**：順序重組本身就有寫入的表達力 | 進 Test 3（1000 筆事實流） |
+| B 與 A 都幾乎不動 | 該基底的張成不足（不是超參問題） | 換基底（`ffn_svd_split`／`hybrid_ortho`，**尚未實作**）或加大 `k_per_step`／候選池；不要盲調 lr |
+| C 明顯優於 B | 表達力主要來自步長微調，不是重組 | 論文賣點要改寫成「重組＋步長」 |
+| D 明顯優於 B | 深度有幫助 | 掃 3／4 層 |
+| Test 2：F1 掉回接近起點，或 `order effect / program effect` ≥ 0.2 | **順序因果性成立** | Test 3 |
+| Test 2：order effect ≈ 0，但程式仍有效果 | 鏈退化成無序集合（看 `chain_diagnostics` 的 overlap=1.0／gap≈0） | 先跑上面兩支補救（步位置編碼、pair 模式），仍為 0 就誠實寫成「重組成立、重排不成立」 |
+| 四個 Test 1 格都失敗 | 表達力極限不在鏈上 | 回頭檢查 gate 命中率（`s_max`／below-tau）、`update_lr_program` 是否過小 |
+
+**尚未做（等 Test 1／2 過關才動）**：Test 3（1000 筆事實流＋NQ／GSM8K＋撤銷對照）。程式路徑已備（`continual_update.py --method recombo_chain`，撤銷＝刪條目），但只跑過 dry-run，`runs.jsonl` 的配對比較還沒接。`basis_init_mode` 的 `ffn_svd_split`／`hybrid_ortho` 會直接 `assert` 拒絕（明確未實作），不是靜默降級。
 
 ---
 

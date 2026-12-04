@@ -18,6 +18,12 @@ RESIDUAL_SCALE_MODES = {"inv_sqrt_c", "none", "learnable"}
 NEW_BANK_KEY_INITS = {"query_kmeans", "query_sample", "random"}
 NEW_BANK_V_INITS = {"zero", "small_normal"}
 BANK_BIAS_MODES = {"learnable", "none"}
+# --- v4 ReCo-PEER (spec/come_v4_recombination_spec.md §3) ---
+REORDERING_MODES = {"discrete_ste", "soft_topk_chain", "permutation_pair"}
+PROGRAM_GRANULARITIES = {"per_batch", "per_fact"}
+BASIS_INIT_MODES = {"warmup_pool", "ffn_svd_split", "hybrid_ortho"}
+PROGRAM_POOL_INITS = {"activation", "random"}
+PROGRAM_ADDRESS_POSITIONS = {"qa", "all"}
 
 # Single RTX 4090 (24GB) cap on the total number of micro-experts per
 # mounted layer. Configs beyond it must set allow_large_memory (cloud).
@@ -63,6 +69,45 @@ class Config:
     # top-k each grown bank retrieves per head and chain step (None = top_k_per_step)
     grown_bank_top_k: Optional[int] = None
     base_bank_freeze_on_grow: bool = True
+
+    # --- v4 ReCo-PEER: frozen micro-expert basis + ordered chain programs
+    # (spec/come_v4_recombination_spec.md §2, variables in §3) ---
+    # v3 behaviour is the default, so every v3 run stays bit-for-bit: the v4
+    # config (configs/qwen05b_4090_v4.yaml) turns these on.
+    enable_program_table: bool = False
+    # lock every micro-expert's w_down / w_up (requires_grad = False): the only
+    # thing a write may learn is the ordering / mixing of frozen experts
+    freeze_micro_experts: bool = False
+    # experts per program chain step (None = top_k_per_step, i.e. iso-compute with the base chain)
+    k_per_step: Optional[int] = None
+    # chain depth of the *program* chain (None = chain_depth). Kept separate because the
+    # warmed-up checkpoint has per-step key tables only for its own C: varying the program
+    # depth from a C=1 warm-up keeps the frozen basis identical across the comparison.
+    program_chain_depth: Optional[int] = None
+    # discrete_ste: hard top-k, straight-through gradient; soft_topk_chain: soft
+    # weights over the whole candidate pool; permutation_pair: k=1 over a pair
+    reordering_mode: str = "discrete_ste"
+    # tau of the similarity gate; s_max < tau means the program is not applied at all
+    program_routing_threshold: float = 0.75
+    program_granularity: str = "per_batch"
+    # learnable per-step scales gamma_t (False = pure recombination, the Test 1 ablation)
+    allow_step_scalars: bool = False
+    basis_init_mode: str = "warmup_pool"
+    # sigma(kappa * (s_max - tau)): how hard the gate switches on above tau
+    program_gate_sharpness: float = 20.0
+    # candidate frozen experts a program step may choose from (>= k_per_step)
+    program_candidate_pool: int = 16
+    program_pool_init: str = "activation"
+    # "strict": the tau gate decides. "open": entries fire wherever they are the nearest
+    # address -- only for writing (a small gate at the write positions would starve the chain).
+    program_gate_mode: str = "strict"
+    # AdamW lr for the program parameters (logits / step scales / step encodings)
+    update_lr_program: float = 0.05
+    # which positions of the write prompt supply the address key c_m and the candidate pool
+    program_address_positions: str = "qa"
+    # optional per-step position vector p_t inside the chain
+    use_step_encoding: bool = False
+    program_max_entries: int = 512
 
     # --- fixed data protocol (spec §2) ---
     data_dir: str = "data"
@@ -141,6 +186,7 @@ class Config:
     # derived by validate()
     top_k_per_step: Optional[int] = None
     init_total_experts: Optional[int] = None
+    program_k_per_step: Optional[int] = None
 
     def __post_init__(self) -> None:
         """Coerce and type-check scalar fields. PyYAML reads `1e-6` (no
@@ -215,6 +261,31 @@ class Config:
         assert self.top_k_per_step >= 1
         assert sum(min(m, self.top_k_per_step) for m in self.bank_grid_sides) >= self.top_k_per_step, (
             "combined per-bank candidate pool must be >= top_k_per_step"
+        )
+
+        # --- v4 ReCo-PEER ---
+        assert self.reordering_mode in REORDERING_MODES
+        assert self.program_granularity in PROGRAM_GRANULARITIES
+        assert self.basis_init_mode in BASIS_INIT_MODES
+        assert self.program_pool_init in PROGRAM_POOL_INITS
+        assert self.program_address_positions in PROGRAM_ADDRESS_POSITIONS
+        assert self.program_gate_mode in {"strict", "open"}
+        assert 0.0 < self.program_routing_threshold <= 1.0, "program_routing_threshold is a cosine threshold in (0, 1]"
+        assert self.program_gate_sharpness > 0.0
+        assert 1 <= self.program_max_entries
+        assert self.k_per_step is None or self.k_per_step >= 1
+        assert self.program_chain_depth is None or self.program_chain_depth >= 1
+        self.program_k_per_step = self.k_per_step or self.top_k_per_step
+        if self.reordering_mode == "permutation_pair":
+            # an explicit pair: each step picks one of exactly two frozen experts
+            assert self.program_k_per_step == 1, "permutation_pair needs k_per_step=1"
+            assert self.program_candidate_pool == 2, "permutation_pair needs program_candidate_pool=2"
+        else:
+            assert self.program_candidate_pool >= self.program_k_per_step, (
+                "program_candidate_pool must be >= k_per_step"
+            )
+        assert self.init_total_experts >= self.program_candidate_pool, (
+            "the frozen pool must be at least as large as a program's candidate pool"
         )
         return self
 

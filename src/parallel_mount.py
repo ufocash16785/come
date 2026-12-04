@@ -37,12 +37,19 @@ class ParallelMemoryFFN(nn.Module):
         # branch is silent at positions where it is 0. Applied only to a pass whose length is T
         # (the prompt pass of generate; one-token decode steps are left alone).
         self.read_mask = None
+        # v4: set True to keep the float32 branch input of the most recent pass in `_last_x`
+        # (read by continual.register_programs to seed a chain program's address and pool).
+        self.capture_x = False
+        self._last_x = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.orig_ffn(x)
         if not self.memory_enabled:
             return out
-        delta = self.memory.forward_delta(x.to(torch.float32))
+        branch_in = x.to(torch.float32)
+        if self.capture_x:
+            self._last_x = branch_in.detach()
+        delta = self.memory.forward_delta(branch_in)
         if self.read_mask is not None and self.read_mask.shape[1] == delta.shape[1]:
             delta = delta * self.read_mask.to(delta.dtype)
         if self.grad_mask is not None:
@@ -108,11 +115,16 @@ def memory_state_dict(mounted: Dict[int, ParallelMemoryFFN]) -> Dict[str, Dict[s
         layer_state = {k: v.detach().clone() for k, v in w.memory.state_dict().items()}
         # which banks are the competing base pool; the rest are additive grown banks
         layer_state[N_BASE_KEY] = torch.tensor(w.memory.n_base)
+        table = w.memory.program_table
+        if table is not None and len(table):
+            # v4: which stream segment each chain program belongs to (revocation bookkeeping)
+            layer_state[PROGRAM_SEGMENTS_KEY] = torch.tensor(table.segments, dtype=torch.long)
         out[str(idx)] = layer_state
     return out
 
 
 N_BASE_KEY = "__n_base__"
+PROGRAM_SEGMENTS_KEY = "__program_segments__"
 
 
 def load_memory_state_dict(
@@ -131,6 +143,7 @@ def load_memory_state_dict(
         layer_state = dict(state[str(idx)])
         mem = w.memory
         n_base = layer_state.pop(N_BASE_KEY, None)  # absent in snapshots older than grown banks
+        segments = layer_state.pop(PROGRAM_SEGMENTS_KEY, None)  # absent before v4
         if n_base is not None and int(n_base) != mem.n_base:
             raise ValueError(
                 f"layer {idx}: snapshot has a base pool of {int(n_base)} bank(s) but the layer was built "
@@ -142,4 +155,13 @@ def load_memory_state_dict(
             side = math.isqrt(n_slots)
             assert side * side == n_slots, f"layer {idx} bank {b}: {n_slots} slots is not a square"
             mem.append_grown_bank(side)
+        table = mem.program_table
+        if table is not None:
+            added = table.rebuild_from_state_keys(
+                layer_state.keys(), device=next(mem.parameters()).device
+            )
+            if added:
+                print(f"[mount] layer {idx}: rebuilt {added} chain-program entr(y/ies) from the snapshot")
+            if segments is not None:
+                table.segments = [int(s) for s in segments.tolist()][: len(table)]
         mem.load_state_dict(layer_state)
