@@ -36,7 +36,7 @@ class SegmentEdit:
 
     @property
     def n_atoms(self) -> int:
-        return sum(int(r["local"].numel()) for r in self.rows)
+        return sum(int(r["local"].numel()) for r in self.rows if r.get("kind") != "param")
 
     @property
     def exact_revocable(self) -> bool:
@@ -68,13 +68,22 @@ class EditJournal:
         out = []
         for edit in self.edits.values():
             for row in edit.rows:
+                if row.get("kind") == "param":
+                    continue
                 out.append(row["local"] + row["offset"])
         return torch.cat(out) if out else torch.empty(0, dtype=torch.long)
 
     def cost_bytes(self, segment: Optional[int] = None) -> Dict[str, int]:
+        # whole-tensor (router) entries count by their own size
         edits = [self.edits[segment]] if segment is not None else list(self.edits.values())
         n_atoms = sum(e.n_atoms for e in edits)
-        n_bytes = sum(int(r["down"].numel() + r["up"].numel()) * 4 for e in edits for r in e.rows)
+        n_bytes = sum(
+            int(r["down"].numel() + r["up"].numel()) * 4
+            if r.get("kind") != "param"
+            else int(r["before"].numel()) * 4
+            for e in edits
+            for r in e.rows
+        )
         return {"segments": len(edits), "atoms": n_atoms, "bytes": n_bytes}
 
     # ---------- snapshot / commit ----------
@@ -117,6 +126,8 @@ class EditJournal:
             if other_seg == segment:
                 continue
             for row in other.rows:
+                if row.get("kind") == "param":
+                    continue
                 already.update(int(i) + int(row["offset"]) for i in row["local"])
         edit = SegmentEdit(segment=segment, n_facts=n_facts, n_positions=n_positions)
         for row in snap:
@@ -150,6 +161,8 @@ class EditJournal:
         # overwrite a row that an earlier batch of this segment already saved.
         seen = set()
         for row in prev.rows:
+            if row.get("kind") == "param":
+                continue
             seen.update(int(i) + int(row["offset"]) for i in row["local"])
         for row in edit.rows:
             ids = [int(i) + int(row["offset"]) for i in row["local"]]
@@ -168,6 +181,8 @@ class EditJournal:
             }
             seen.update(int(i) + int(row["offset"]) for i in row["local"])
             for slot, old in enumerate(prev.rows):
+                if old.get("kind") == "param":
+                    continue
                 if old["bank"] == row["bank"]:
                     prev.rows[slot] = {
                         "bank": old["bank"],
@@ -196,6 +211,13 @@ class EditJournal:
             return {"segment": segment, "atoms": 0, "restored": 0, "exact": True, "segments_left": len(self.edits)}
         restored = mismatched = 0
         for row in edit.rows:
+            if row.get("kind") == "param":
+                name = row["name"]
+                tgt = dict(mem.named_parameters())[name]
+                tgt.data.copy_(row["before"].to(tgt.device))
+                restored += int(tgt.numel())
+                mismatched += int((tgt.data != row["before"].to(tgt.device)).any())
+                continue
             bank = mem.banks[row["bank"]]
             local = row["local"].to(bank.w_down.weight.device)
             bank.w_down.weight.data[local] = row["down"].to(bank.w_down.weight.device)
@@ -226,9 +248,44 @@ class EditJournal:
                 "atoms": e.n_atoms,
                 "facts": e.n_facts,
                 "positions": e.n_positions,
-                "bytes": sum(int(r["down"].numel() + r["up"].numel()) * 4 for r in e.rows),
+                "bytes": sum(
+                    int(r["down"].numel() + r["up"].numel()) * 4
+                    if r.get("kind") != "param"
+                    else int(r["before"].numel()) * 4
+                    for r in e.rows
+                ),
+                "router_tensors": sum(1 for r in e.rows if r.get("kind") == "param"),
                 "overlap_with_earlier": e.n_overlap,
                 "exact_revocable": e.exact_revocable,
             }
             for e in sorted(self.edits.values(), key=lambda x: x.segment)
         ]
+
+    # ---------- whole-tensor entries (the router) ----------
+    ROUTER_SUFFIXES = ("keys1", "keys2", "bank_bias", "query_projs.0.weight", "query_projs.0.bias",
+                       "query_norms.0.weight", "query_norms.0.bias")
+
+    @torch.no_grad()
+    def snapshot_tensor(self, mem, name: str) -> Dict[str, object]:
+        """Before-image of one whole tensor (router tensors are small: ~1.2 M params)."""
+        self._check_owner(mem)
+        t = dict(mem.named_parameters())[name]
+        return {"kind": "param", "name": name, "before": t.detach().to("cpu", torch.float32).clone()}
+
+    @torch.no_grad()
+    def commit_tensor(self, segment: int, mem, snap: Dict[str, object]) -> int:
+        """Record the tensor only if this segment's batches actually moved it."""
+        self._check_owner(mem)
+        edit = self.edits.get(segment)
+        if edit is None:
+            edit = SegmentEdit(segment=segment)
+            self.edits[segment] = edit
+        name = snap["name"]
+        if any(r.get("kind") == "param" and r["name"] == name for r in edit.rows):
+            return 0  # an earlier batch of this segment already saved the before-image
+        t = dict(mem.named_parameters())[name].detach()
+        before = snap["before"].to(t.device)
+        if torch.equal(t, before):
+            return 0
+        edit.rows.append({"kind": "param", "name": name, "before": snap["before"]})
+        return 1

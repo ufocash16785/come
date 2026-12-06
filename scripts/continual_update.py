@@ -44,7 +44,9 @@ from continual import (
     replay_backward,
     make_silence_hook,
     role_batch,
+    ROUTER_PARAM_SUFFIXES,
     grad_norm_scores,
+    router_param_names,
     select_edit_atoms,
     register_programs,
     program_stats,
@@ -365,6 +367,7 @@ def main() -> int:
         if args.method == "sparse_adam":
             opt = build_optimizer(params, cfg, args.method)  # no Adam state carried across batches
         edit_snap = edit_sel = None
+        router_snap = {}
         if args.method in EDIT_METHODS:
             edited = {idx: j.edited_ids for idx, j in journals.items()} if cfg.edit_exclude_previous else None
             tfidf_sel = grad_sel = None
@@ -401,6 +404,15 @@ def main() -> int:
                     selection_cache[seg] = edit_sel
             if cfg.journal_mode == "nonzero_rows":
                 edit_snap = {idx: journals[idx].snapshot(mounted[idx].memory, edit_sel[idx]) for idx in edit_sel}
+            if cfg.edit_scope == "atoms+router":
+                # the router is a handful of small tensors; save them whole
+                router_snap = {
+                    idx: [
+                        journals[idx].snapshot_tensor(mounted[idx].memory, n)
+                        for n in router_param_names(mounted[idx].memory)
+                    ]
+                    for idx in mounted
+                }
             if start % (cfg.fact_batch_size * 50) == 0:
                 print(
                     f"[stage3:{args.method}] facts={start} atoms selected per layer: "
@@ -450,6 +462,9 @@ def main() -> int:
                 touched[idx][edit_sel[idx]] = True
                 if cfg.journal_mode != "nonzero_rows":
                     continue
+                if cfg.edit_scope == "atoms+router":
+                    for snap in router_snap[idx]:
+                        journals[idx].commit_tensor(seg, w.memory, snap)
                 edit = journals[idx].commit(seg, w.memory, edit_snap[idx],
                                             n_facts=len(fact_chunk),
                                             n_positions=int(batch["attention_mask"].sum()))
@@ -460,8 +475,10 @@ def main() -> int:
                     int(v.numel()) for v in edit_sel.values()
                 )
                 cost["edit_bytes"] = cost.get("edit_bytes", 0) + sum(
-                    int(r["down"].numel() + r["up"].numel()) * 4 for r in edit.rows
-                )
+                    int(r["down"].numel() + r["up"].numel()) * 4
+                    for r in edit.rows
+                    if r.get("kind") != "param"
+                ) + sum(int(r["before"].numel()) * 4 for r in edit.rows if r.get("kind") == "param")
             print(
                 f"[stage3:{args.method}] segment {seg} journal: "
                 f"{ {str(i): journals[i].edits[seg].n_atoms if seg in journals[i].edits else 0 for i in journals} } atoms"

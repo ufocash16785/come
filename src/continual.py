@@ -354,6 +354,22 @@ def build_optimizer(params: List[nn.Parameter], cfg: Config, method: str) -> tor
     return torch.optim.SGD(params, lr=cfg.update_lr_sparse)  # plain SGD: a masked slot truly does not move
 
 
+ROUTER_PARAM_SUFFIXES = (
+    "keys1",
+    "keys2",
+    "bank_bias",
+    "query_projs.0.weight",
+    "query_projs.0.bias",
+    "query_norms.0.weight",
+    "query_norms.0.bias",
+)
+
+
+def router_param_names(mem) -> list:
+    """Full names of the addressing parameters of one memory layer."""
+    return [n for n, _ in mem.named_parameters() if any(n.endswith(s) or n == s for s in ROUTER_PARAM_SUFFIXES)]
+
+
 def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, method: str):
     """Set requires_grad for `method` and build its optimizer.
     Returns (trainable params, optimizer)."""
@@ -436,6 +452,13 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
                 for emb in (bank.w_up, bank.w_down):
                     emb.weight.requires_grad_(True)
                     params.append(emb.weight)
+        if cfg.edit_scope == "atoms+router":
+            # the last untested explanation for the gap to K5a (which trains keys/query too)
+            for w in mounted.values():
+                for name, p in w.memory.named_parameters():
+                    if any(name.endswith(sfx) or name == sfx for sfx in ROUTER_PARAM_SUFFIXES):
+                        p.requires_grad_(True)
+                        params.append(p)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_experts, weight_decay=0.0)
     elif method == "sparse_edit":
         # every expert row is *eligible*, but only the selected ones may move: the caller
