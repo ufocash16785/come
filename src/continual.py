@@ -460,16 +460,6 @@ def setup_method(model, mounted: Dict[int, ParallelMemoryFFN], cfg: Config, meth
                         p.requires_grad_(True)
                         params.append(p)
         opt = torch.optim.AdamW(params, lr=cfg.update_lr_experts, weight_decay=0.0)
-    elif method == "sparse_edit":
-        # every expert row is *eligible*, but only the selected ones may move: the caller
-        # masks the gradients each step (mask_slot_gradients), which keeps the journal exact
-        params = []
-        for w in mounted.values():
-            for bank in w.memory.banks:
-                for emb in (bank.w_up, bank.w_down):
-                    emb.weight.requires_grad_(True)
-                    params.append(emb.weight)
-        opt = torch.optim.AdamW(params, lr=cfg.update_lr_experts, weight_decay=0.0)
     else:  # sparse_memory / sparse_adam: slot values only; keys, biases and query projections stay frozen
         params = []
         for w in mounted.values():

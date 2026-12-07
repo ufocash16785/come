@@ -180,6 +180,7 @@ class EditJournal:
                 "up": row["up"][keep],
             }
             seen.update(int(i) + int(row["offset"]) for i in row["local"])
+            matched = False
             for slot, old in enumerate(prev.rows):
                 if old.get("kind") == "param":
                     continue
@@ -191,7 +192,12 @@ class EditJournal:
                         "down": torch.cat([old["down"], row["down"]]),
                         "up": torch.cat([old["up"], row["up"]]),
                     }
+                    matched = True
                     break
+            if not matched:
+                # the segment's first atom rows arriving after a whole-tensor entry: append,
+                # never drop (dropping them silently loses the before-image)
+                prev.rows.append(row)
         prev.n_facts = max(prev.n_facts, edit.n_facts)
         prev.n_positions += edit.n_positions
         prev.n_overlap += edit.n_overlap

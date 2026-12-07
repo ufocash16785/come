@@ -228,7 +228,7 @@ def test_sparse_edit_method_trains_only_weights_not_the_router():
 
 def test_two_commits_in_the_same_segment_restore_the_earliest_rows():
     """A quarter of the stream is many write batches; the journal must keep the first one."""
-    cfg = _cfg()
+    cfg = _cfg(edit_scope="atoms+router")  # the router must be trainable for it to move
     model, tok, device, mounted = _model(cfg)
     batch = _batch(device)
     mem = mounted[1].memory
@@ -283,3 +283,49 @@ def test_nonzero_weight_decay_would_break_the_journal():
     ids = torch.arange(after.shape[0], device=device)
     outside = ids[~torch.isin(ids, keep)]
     assert not torch.equal(after[outside], before[outside]), "decoupled decay moved unselected rows"
+
+
+def test_mixed_router_and_atom_segment_restores_both():
+    """A segment may hold whole-tensor (router) rows and atom rows at once.
+
+    Regression test for `commit` dropping atom rows when the segment already had a
+    whole-tensor entry: the atoms had moved but their before-images were never stored, so
+    revocation restored half the segment.
+    """
+    cfg = _cfg()
+    model, tok, device, mounted = _model(cfg)
+    batch = _batch(device)
+    mem = mounted[1].memory
+    router_name = list(dict(mem.named_parameters()))[0]
+    before = {k: v.detach().clone() for k, v in mem.state_dict().items()}
+
+    journal = EditJournal()
+    params, opt = setup_method(model, mounted, cfg, "sparse_edit")
+    sel = select_edit_atoms(model, mounted, cfg, batch)
+    atoms_snap = journal.snapshot(mem, sel[1])
+
+    # a router tensor that certainly changed
+    router_snap = journal.snapshot_tensor(mem, router_name)
+    with torch.no_grad():
+        dict(mem.named_parameters())[router_name].add_(0.01)
+    assert journal.commit_tensor(0, mem, router_snap) == 1
+
+    # atoms move too, and are committed *after* the router row
+    opt.zero_grad()
+    loss = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits.float().pow(2).mean()
+    loss.backward()
+    for idx, w in mounted.items():
+        mask_slot_gradients(w, sel[idx])
+    opt.step()
+    journal.commit(0, mem, atoms_snap, n_facts=2, n_positions=12)
+
+    entry = journal.edits[0]
+    assert entry.n_atoms == int(sel[1].numel()), "atom rows must be stored alongside a router row"
+    assert sum(1 for r in entry.rows if r.get("kind") == "param") == 1
+
+    info = journal.revoke(mem, 0)
+    after = mem.state_dict()
+    for name in ("banks.0.w_down.weight", "banks.0.w_up.weight"):
+        assert torch.equal(after[name], before[name]), name
+    assert torch.equal(dict(mem.named_parameters())[router_name], before[router_name])
+    assert info["exact"] is True
