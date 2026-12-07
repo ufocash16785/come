@@ -108,6 +108,11 @@ def before_cache_path(ckpt_path: Path, protocol, cfg) -> Path:
         "eval_batch_size": cfg.eval_batch_size,
         "eval_limit": cfg.eval_limit,
         "eval_limit_intermediate": cfg.eval_limit_intermediate,
+        # these change what the frozen router sees, hence the pre-write numbers themselves
+        "routing_window": cfg.routing_window,
+        "window_fusion_alpha": cfg.window_fusion_alpha,
+        "inner_residual": cfg.inner_residual,
+        "router_sharing": cfg.router_sharing,
     }
     h.update(json.dumps(key, sort_keys=True).encode())
     return ROOT / "results" / f"before_cache_{h.hexdigest()[:16]}.json"
