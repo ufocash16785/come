@@ -1,0 +1,9 @@
+{
+  "gsm_boundary_bad": 0,
+  "wikitext_pooled_nll": 1.7379659235477447,
+  "gsm_own_nll": 7.960167374977699,
+  "gsm_borrowed_nll": 8.742345193716195,
+  "containment_same_input": 1.0,
+  "containment_v13": 0.255859375,
+  "router2_equal_router1": true
+}

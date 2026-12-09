@@ -1,0 +1,17 @@
+{
+  "gate": "Gate 1-v13 (spec v1.4)",
+  "v13_val_ppl_500": 8.327085740053716,
+  "flat_val_ppl_500": 8.097712935317368,
+  "flat_val_ppl_1000": 8.055314053382126,
+  "orig_val_ppl_500": 7.562283158511293,
+  "delta_vs_flat_500": 0.22937280473634836,
+  "delta_vs_flat_1000": 0.27177168667159,
+  "gamma2_final": 0.010009765625,
+  "containment_final": 0.2608911097049713,
+  "c1_significantly_better_than_flat": false,
+  "c2_gamma_gt_0.01": true,
+  "c3_containment_gt_0.12": true,
+  "pass": false,
+  "kill_criterion_triggered": true,
+  "note": "per-window NLL was only stored at the final eval point, so the paired test at step 500 cannot be run directly; the aggregate comparison at 500 (+0.229) and the paired test against flat@1000 (CI entirely > 0) both point the same way, so the verdict does not depend on that gap."
+}
