@@ -1,0 +1,6 @@
+torch>=2.4
+transformers>=4.45
+datasets>=2.20
+accelerate>=0.33
+bitsandbytes>=0.44
+numpy

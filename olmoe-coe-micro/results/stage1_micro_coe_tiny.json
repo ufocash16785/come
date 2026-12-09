@@ -1,0 +1,96 @@
+{
+  "spec": "v1.2",
+  "arm": "micro_coe",
+  "tag": "tiny",
+  "args": {
+    "arm": "micro_coe",
+    "model_id": "allenai/OLMoE-1B-7B-0125",
+    "layer_idx": 2,
+    "slices_per_expert": 16,
+    "chain_depth": 2,
+    "top_k_per_step": 64,
+    "gamma2": 0.1,
+    "chunk": 32,
+    "steps": 5,
+    "batch": 2,
+    "seq_len": 32,
+    "val_windows": 4,
+    "gsm8k_n": 2,
+    "lr_experts": 0.001,
+    "lr_router": 0.001,
+    "warmup": 50,
+    "grad_clip": 1.0,
+    "lb_coef": 0.01,
+    "grad_checkpointing": false,
+    "eval_every": 2,
+    "seed": 0,
+    "tiny": true,
+    "preflight_steps": 0,
+    "out_dir": "/home/cash/projects/olmoe-coe-micro/results",
+    "tag": "tiny"
+  },
+  "trainable_params": 229376,
+  "optimizer": "Adam8bit(bnb 0.50.2)",
+  "val_ppl_start": 557.115071814254,
+  "val_ppl_final": 557.0399398816586,
+  "gsm8k_nll_start": NaN,
+  "gsm8k_nll_final": NaN,
+  "routing_start": {
+    "union_coverage_pct": 100.0,
+    "effective_count_pct": 77.54697719737351,
+    "top1pct_share_pct": 1.5289306640625,
+    "tokens_measured": 512,
+    "mean_step1_step2_jaccard": 0.3539537191390991
+  },
+  "routing_final": {
+    "union_coverage_pct": 100.0,
+    "effective_count_pct": 80.56714726457665,
+    "top1pct_share_pct": 1.52587890625,
+    "tokens_measured": 512,
+    "mean_step1_step2_jaccard": 0.3421412408351898
+  },
+  "peak_vram_mb": 40.07568359375,
+  "train_tokens_per_s": 615.0704808830916,
+  "train_seconds": 0.5202655792236328,
+  "wall_seconds": 3.8291165828704834,
+  "curve": [
+    {
+      "step": 0,
+      "loss": 6.302674293518066,
+      "aux": 2.0990686416625977,
+      "gnorm": 0.0072021484375
+    },
+    {
+      "step": 1,
+      "loss": 6.3184051513671875,
+      "aux": 2.1209359169006348,
+      "gnorm": 0.0079345703125
+    },
+    {
+      "step": 2,
+      "val_ppl": 557.0630062264622
+    },
+    {
+      "step": 2,
+      "loss": 6.331281661987305,
+      "aux": 2.056377410888672,
+      "gnorm": 0.006500244140625
+    },
+    {
+      "step": 3,
+      "loss": 6.320271968841553,
+      "aux": 2.179621934890747,
+      "gnorm": 0.00927734375
+    },
+    {
+      "step": 4,
+      "val_ppl": 557.0750710249763
+    },
+    {
+      "step": 4,
+      "loss": 6.332615375518799,
+      "aux": 2.070000410079956,
+      "gnorm": 0.00677490234375
+    }
+  ]
+}

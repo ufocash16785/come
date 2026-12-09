@@ -1,0 +1,84 @@
+{
+  "spec": "v1.2",
+  "arm": "orig",
+  "tag": "tiny",
+  "args": {
+    "arm": "orig",
+    "model_id": "allenai/OLMoE-1B-7B-0125",
+    "layer_idx": 2,
+    "slices_per_expert": 16,
+    "chain_depth": 1,
+    "top_k_per_step": 128,
+    "gamma2": 0.1,
+    "chunk": 32,
+    "steps": 5,
+    "batch": 2,
+    "seq_len": 32,
+    "val_windows": 4,
+    "gsm8k_n": 2,
+    "lr_experts": 0.001,
+    "lr_router": 0.001,
+    "warmup": 50,
+    "grad_clip": 1.0,
+    "lb_coef": 0.01,
+    "grad_checkpointing": false,
+    "eval_every": 2,
+    "seed": 0,
+    "tiny": true,
+    "preflight_steps": 0,
+    "out_dir": "/home/cash/projects/olmoe-coe-micro/results",
+    "tag": "tiny"
+  },
+  "trainable_params": 197632,
+  "optimizer": "Adam8bit(bnb 0.50.2)",
+  "val_ppl_start": 557.1338906597055,
+  "val_ppl_final": 556.0555588531998,
+  "gsm8k_nll_start": NaN,
+  "gsm8k_nll_final": NaN,
+  "routing_start": {},
+  "routing_final": {},
+  "peak_vram_mb": 19.9150390625,
+  "train_tokens_per_s": 549.7396576991478,
+  "train_seconds": 0.5820937156677246,
+  "wall_seconds": 3.52734637260437,
+  "curve": [
+    {
+      "step": 0,
+      "loss": 6.302990436553955,
+      "aux": 0.0,
+      "gnorm": 0.0615234375
+    },
+    {
+      "step": 1,
+      "loss": 6.318155288696289,
+      "aux": 0.0,
+      "gnorm": 0.06640625
+    },
+    {
+      "step": 2,
+      "val_ppl": 556.9387402998503
+    },
+    {
+      "step": 2,
+      "loss": 6.331826210021973,
+      "aux": 0.0,
+      "gnorm": 0.051513671875
+    },
+    {
+      "step": 3,
+      "loss": 6.319630146026611,
+      "aux": 0.0,
+      "gnorm": 0.06787109375
+    },
+    {
+      "step": 4,
+      "val_ppl": 556.477218358458
+    },
+    {
+      "step": 4,
+      "loss": 6.331332683563232,
+      "aux": 0.0,
+      "gnorm": 0.0576171875
+    }
+  ]
+}
