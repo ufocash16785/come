@@ -14,6 +14,7 @@
     "top_k_step1": 0,
     "top_k_step2": 0,
     "router2_init": "broadcast_noise",
+    "flat_k": 0,
     "chunk": 16,
     "steps": 5,
     "batch": 2,
@@ -80,9 +81,9 @@
   "routing_final": {},
   "gamma2_final": null,
   "peak_vram_mb": 0.0,
-  "train_tokens_per_s": 1122.6564129759263,
-  "train_seconds": 0.2850382328033447,
-  "wall_seconds": 2.355377197265625,
+  "train_tokens_per_s": 1146.9473439541555,
+  "train_seconds": 0.27900147438049316,
+  "wall_seconds": 2.3514225482940674,
   "curve": [
     {
       "step": 0,

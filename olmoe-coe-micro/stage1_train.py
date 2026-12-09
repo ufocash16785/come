@@ -206,6 +206,108 @@ class MicroLayer(nn.Module):
         return out.reshape(b, seq, hid), pooled
 
 
+# --------------------------------------------------------------- orig-64 CoE (no splitting)
+def moe_sum(experts, x, router_w=None, k=None, norm_topk_prob=False, idx=None, weights=None):
+    """Same maths as OlmoeSparseMoeBlock's per-expert loop, but with an arbitrary router /
+    selection. x: [N, H]. Returns (out, logits)."""
+    if idx is None:
+        logits = F.linear(x, router_w)
+        probs = F.softmax(logits, dim=1, dtype=torch.float32)
+        tw, idx = torch.topk(probs, k, dim=-1)
+        if norm_topk_prob:
+            tw = tw / tw.sum(dim=-1, keepdim=True)
+        weights = tw.to(x.dtype)
+    else:
+        logits = F.linear(x, router_w) if router_w is not None else None
+    out = torch.zeros_like(x)
+    for e in range(len(experts)):
+        tok, slot = torch.where(idx == e)
+        if tok.numel() == 0:
+            continue
+        y = experts[e](x[tok]) * weights[tok, slot].unsqueeze(-1)
+        out.index_add_(0, tok, y.to(out.dtype))
+    return out, logits
+
+
+class OrigCoE(nn.Module):
+    """CoE on the ORIGINAL 64 pretrained experts (no slicing).
+
+    Step 1 = the untouched pretrained block (router + top-8), so with gamma2 == 0 the layer
+    output is bit-identical to the original model.
+    Step 2 = a second router (exact copy of step 1 at init) selecting top_k2 experts on the
+    residual state h1 (spec v1.4 option A), sharing the SAME expert table, added with a
+    learnable scale initialised at 0.
+    """
+
+    def __init__(self, base_mlp, top_k2=None, learnable_gamma=True, gamma2=0.0,
+                 flat_k=None):
+        super().__init__()
+        self.base = base_mlp
+        self.num_experts = base_mlp.num_experts
+        self.top_k = base_mlp.top_k
+        self.norm_topk_prob = base_mlp.norm_topk_prob
+        self.mode = "flat" if flat_k else "coe"
+        self.top_k2 = top_k2 or base_mlp.top_k
+        self.flat_k = flat_k
+        if self.mode == "coe":
+            self.router2 = nn.Parameter(base_mlp.gate.weight.detach().clone())
+            if learnable_gamma:
+                self.gamma2 = nn.Parameter(torch.zeros(()))
+            else:
+                self.gamma2 = float(gamma2)
+        else:
+            self.router2 = None
+            self.gamma2 = 0.0
+        self.learnable_gamma = learnable_gamma
+        self.collect = False
+        self.collected: list[dict] = []
+        self.aux_loss = torch.zeros(())
+
+    @property
+    def gamma(self):
+        g = self.gamma2
+        return float(g.detach()) if isinstance(g, nn.Parameter) else float(g)
+
+    def forward(self, hidden_states):
+        b, seq, hid = hidden_states.shape
+        x = hidden_states.reshape(-1, hid)
+
+        if self.mode == "flat":
+            # equal-compute control: ONE pass over flat_k experts (the pretrained top-8 pass is
+            # skipped, otherwise this arm would cost more than the CoE arm), weight mass
+            # rescaled to the top-k baseline's mass so the layer output scale is unchanged
+            logits1 = F.linear(x, self.base.gate.weight)
+            probs = F.softmax(logits1.float(), dim=1, dtype=torch.float32)
+            tw, idx = torch.topk(probs, self.flat_k, dim=-1)
+            mass_k = probs.topk(self.top_k, dim=-1).values.sum(-1, keepdim=True)
+            mass_f = tw.sum(-1, keepdim=True)
+            tw = tw * (mass_k / mass_f)
+            w = tw.to(x.dtype)
+            out, _ = moe_sum(self.base.experts, x, idx=idx, weights=w)
+            self.aux_loss = torch.zeros((), device=x.device)
+            return out.reshape(b, seq, hid), logits1
+
+        h1, logits1 = self.base(hidden_states)      # untouched pretrained path (step 1)
+        h1 = h1.reshape(-1, hid) if h1.dim() == 3 else h1
+        logits2 = F.linear(h1, self.router2)
+        probs2 = F.softmax(logits2, dim=1, dtype=torch.float32)
+        tw2, idx2 = torch.topk(probs2, self.top_k2, dim=-1)
+        if self.norm_topk_prob:
+            tw2 = tw2 / tw2.sum(dim=-1, keepdim=True)
+        frac = torch.zeros(self.num_experts, device=x.device, dtype=torch.float32)
+        frac.scatter_add_(0, idx2.reshape(-1), torch.ones(idx2.numel(), device=x.device))
+        frac = frac / idx2.numel()
+        aux = self.num_experts * torch.sum(frac * probs2.mean(dim=0))
+        s2, _ = moe_sum(self.base.experts, h1, idx=idx2, weights=tw2.to(h1.dtype))
+        out = h1 + self.gamma2 * s2
+        self.aux_loss = aux
+        if self.collect:
+            idx1 = torch.topk(F.softmax(logits1.float(), dim=-1), self.top_k, dim=-1).indices
+            self.collected.append({"step1_idx": idx1.detach().cpu(),
+                                   "step2_idx": idx2.detach().cpu()})
+        return out.reshape(b, seq, hid), logits1
+
+
 # --------------------------------------------------------------------------- data
 def build_texts(args, tok, tiny: bool):
     from datasets import load_dataset
@@ -285,7 +387,7 @@ def eval_gsm8k_nll(model, tok, pairs, dev):
 
 
 @torch.no_grad()
-def eval_routing(micro: MicroLayer, model, val_batches, dev, n_micro):
+def eval_routing(micro, model, val_batches, dev, n_micro):
     micro.collect = True
     micro.collected = []
     for ids in val_batches:
@@ -328,7 +430,8 @@ def eval_routing(micro: MicroLayer, model, val_batches, dev, n_micro):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", default="micro_flat",
-                    choices=["orig", "micro_flat", "micro_coe", "micro_coe_v13", "micro_lossless"])
+                    choices=["orig", "micro_flat", "micro_coe", "micro_coe_v13", "micro_lossless",
+                            "orig_coe", "orig_flat16"])
     ap.add_argument("--model-id", default="allenai/OLMoE-1B-7B-0125")
     ap.add_argument("--layer-idx", type=int, default=8)
     ap.add_argument("--slices-per-expert", type=int, default=16)
@@ -340,6 +443,8 @@ def main() -> None:
     ap.add_argument("--top-k-step1", type=int, default=0)
     ap.add_argument("--top-k-step2", type=int, default=0)
     ap.add_argument("--router2-init", default="broadcast_noise", choices=["broadcast_noise", "copy"])
+    ap.add_argument("--flat-k", type=int, default=0,
+                    help="orig_flat16 equal-compute control: one pass over flat_k experts")
     ap.add_argument("--chunk", type=int, default=16,
                     help="tokens per gather chunk; VRAM ~ chunk*K*d_micro*H*2B*3. "
                          "K=128 (micro_flat) needs chunk<=8 on a 24 GB card, "
@@ -428,6 +533,29 @@ def main() -> None:
         module = orig_mlp
         groups = [{"params": list(orig_mlp.parameters()), "lr": args.lr_experts}]
         micro = None
+    elif args.arm in ("orig_coe", "orig_flat16"):
+        for p in orig_mlp.parameters():
+            p.requires_grad_(True)
+        if args.arm == "orig_flat16":
+            flat_k = min(args.flat_k or 16, orig_mlp.num_experts)
+            module = OrigCoE(orig_mlp, flat_k=flat_k).to(device=dev)
+            groups = [{"params": list(orig_mlp.parameters()), "lr": args.lr_experts}]
+        else:
+            # gamma2 == 0 -> learnable gate initialised at 0 (same start as orig).
+            # gamma2 >  0 -> FIXED scale (no learning), used for the forced-gamma sweep that
+            # separates "the chain cannot help" from "the optimiser turned it off".
+            learnable = args.gamma2 == 0.0
+            module = OrigCoE(orig_mlp, top_k2=args.top_k_step2 or orig_mlp.top_k,
+                             learnable_gamma=learnable, gamma2=args.gamma2).to(device=dev)
+            rt = [module.router2]
+            if isinstance(module.gamma2, nn.Parameter):
+                rt.append(module.gamma2)
+            groups = [
+                {"params": list(orig_mlp.parameters()), "lr": args.lr_experts},
+                {"params": rt, "lr": args.lr_router},
+            ]
+        blk.mlp = module
+        micro = module
     else:
         micro = MicroLayer(
             orig_mlp,
@@ -507,7 +635,8 @@ def main() -> None:
     model.eval()
     ppl0, nll0 = eval_ppl(model, val_batches, dev)
     gsm0 = eval_gsm8k_nll(model, tok, gsm_small, dev)
-    routing0 = eval_routing(micro, model, val_batches, dev, micro.n_micro) if micro and args.arm != "micro_lossless" else {}
+    n_slots = getattr(micro, 'n_micro', None) or getattr(micro, 'num_experts', 64)
+    routing0 = eval_routing(micro, model, val_batches, dev, n_slots) if micro is not None and args.arm != "micro_lossless" else {}
     model.train()
     if dev == "cuda":
         torch.cuda.reset_peak_memory_stats()
@@ -560,7 +689,7 @@ def main() -> None:
     model.eval()
     ppl1, nll1 = eval_ppl(model, val_batches, dev)
     gsm1 = eval_gsm8k_nll(model, tok, gsm_small, dev)
-    routing1 = eval_routing(micro, model, val_batches, dev, micro.n_micro) if micro and args.arm != "micro_lossless" else {}
+    routing1 = eval_routing(micro, model, val_batches, dev, n_slots) if micro is not None and args.arm != "micro_lossless" else {}
     peak = torch.cuda.max_memory_allocated() / 2**20 if dev == "cuda" else 0.0
     tok_per_s = (steps * args.batch * args.seq_len) / max(1e-9, t_train)
     print(f"[final] val_ppl={ppl1:.4f} (start {ppl0:.4f}) gsm8k_nll={gsm1:.4f} "
