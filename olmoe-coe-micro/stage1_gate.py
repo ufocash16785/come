@@ -29,12 +29,12 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 
 def load(out_dir: pathlib.Path, arm: str):
+    """Only the canonical file counts. A leftover stage1_<arm>_tiny.json is a 5-step
+    random-model smoke test and must never be read as an arm result (it happened: the gate
+    once reported micro_flat as PPL 557 because the real run had crashed)."""
     p = out_dir / f"stage1_{arm}.json"
     if not p.exists():
-        cands = sorted(out_dir.glob(f"stage1_{arm}_*.json"))
-        if not cands:
-            return None
-        p = cands[-1]
+        return None
     return json.loads(p.read_text())
 
 
@@ -55,6 +55,7 @@ def main() -> None:
     out = pathlib.Path(args.out_dir)
 
     arms = {a: load(out, a) for a in ("orig", "micro_flat", "micro_coe")}
+    v13 = load(out, "micro_coe_v13")   # spec-v1.3 proposal arm (optional, supplementary)
     print("=== Stage 1 result files ===")
     for a, r in arms.items():
         if r is None:
@@ -70,6 +71,19 @@ def main() -> None:
                   f"| effective {rf.get('effective_count_pct', float('nan')):.2f}% "
                   f"| top1% share {rf.get('top1pct_share_pct', float('nan')):.2f}% "
                   f"| jaccard {rf.get('mean_step1_step2_jaccard', float('nan')):.4f}")
+
+    if v13 is not None:
+        rf = v13.get("routing_final") or {}
+        print(f"  {'micro_coe_v13':11s} val_ppl {v13['val_ppl_start']:.4f} -> {v13['val_ppl_final']:.4f} "
+              f"| gamma2 {v13.get('gamma2_final')} "
+              f"| gsm8k_nll {v13['gsm8k_nll_start']:.4f} -> {v13['gsm8k_nll_final']:.4f} "
+              f"| steps {v13['trainable_params']/1e6:.2f}M trainable")
+        if rf:
+            print(f"              routing: effective {rf.get('effective_count_pct', float('nan')):.2f}% "
+                  f"| covered_by_step1 {rf.get('mean_step2_covered_by_step1', float('nan')):.4f}")
+        print(f"              500-step checkpoint: "
+              + ", ".join(f"step{c['step']}={c['val_ppl']:.4f}"
+                          for c in v13["curve"] if "val_ppl" in c))
 
     if any(v is None for v in arms.values()):
         print("\nGate 1 cannot be evaluated: missing arm(s).")
@@ -135,6 +149,11 @@ def main() -> None:
     if jac0 is not None and jac0 < 0.70:
         print(f"  WARNING: jaccard was already {jac0:.4f} before training, so c3 passes "
               "trivially; use the change during training instead.")
+    if v13 is not None and arms["orig"] is not None:
+        d13 = v13["val_ppl_final"] - arms["orig"]["val_ppl_final"]
+        print(f"  v13 vs orig (same start by construction): {d13:+.4f} "
+              f"({'within 0.2' if abs(d13) <= 0.2 else 'outside 0.2'})")
+
     if kills:
         print("\nKILL CRITERIA TRIPPED:")
         for k in kills:

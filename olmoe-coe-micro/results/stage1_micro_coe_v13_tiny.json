@@ -1,0 +1,140 @@
+{
+  "spec": "v1.2",
+  "arm": "micro_coe_v13",
+  "tag": "tiny",
+  "args": {
+    "arm": "micro_coe_v13",
+    "model_id": "allenai/OLMoE-1B-7B-0125",
+    "layer_idx": 2,
+    "slices_per_expert": 16,
+    "chain_depth": 2,
+    "top_k_per_step": 64,
+    "gamma2": 0.0,
+    "learnable_gamma": true,
+    "top_k_step1": 128,
+    "top_k_step2": 64,
+    "router2_init": "copy",
+    "chunk": 16,
+    "steps": 5,
+    "batch": 2,
+    "seq_len": 32,
+    "val_windows": 4,
+    "gsm8k_n": 2,
+    "lr_experts": 0.001,
+    "lr_router": 0.001,
+    "warmup": 50,
+    "grad_clip": 1.0,
+    "lb_coef": 0.01,
+    "grad_checkpointing": false,
+    "eval_every": 2,
+    "seed": 0,
+    "dtype": "auto",
+    "tiny": true,
+    "preflight_steps": 0,
+    "out_dir": "/home/cash/projects/olmoe-coe-micro/results",
+    "tag": "tiny"
+  },
+  "trainable_params": 229377,
+  "optimizer": "Adam8bit(bnb 0.50.2)",
+  "val_ppl_start": 557.198373163594,
+  "val_ppl_final": 556.9668742000716,
+  "nll_start_per_window": [
+    6.3167948722839355,
+    6.3244948387146,
+    6.312067985534668,
+    6.352659702301025,
+    6.310632228851318,
+    6.3167948722839355,
+    6.3244948387146,
+    6.312067985534668,
+    6.352659702301025,
+    6.310632228851318,
+    6.3167948722839355,
+    6.3244948387146,
+    6.312067985534668,
+    6.352659702301025,
+    6.310632228851318,
+    6.3167948722839355
+  ],
+  "nll_final_per_window": [
+    6.3163228034973145,
+    6.324106693267822,
+    6.311686038970947,
+    6.3522868156433105,
+    6.310187816619873,
+    6.3163228034973145,
+    6.324106693267822,
+    6.311686038970947,
+    6.3522868156433105,
+    6.310187816619873,
+    6.3163228034973145,
+    6.324106693267822,
+    6.311686038970947,
+    6.3522868156433105,
+    6.310187816619873,
+    6.3163228034973145
+  ],
+  "gsm8k_nll_start": NaN,
+  "gsm8k_nll_final": NaN,
+  "routing_start": {
+    "union_coverage_pct": 100.0,
+    "effective_count_pct": 100.00000133325801,
+    "top1pct_share_pct": 0.78125,
+    "tokens_measured": 512,
+    "mean_step2_covered_by_step1": 1.0,
+    "mean_step1_step2_jaccard": 0.5
+  },
+  "routing_final": {
+    "union_coverage_pct": 100.0,
+    "effective_count_pct": 100.00000133325801,
+    "top1pct_share_pct": 0.78125,
+    "tokens_measured": 512,
+    "mean_step2_covered_by_step1": 1.0,
+    "mean_step1_step2_jaccard": 0.5
+  },
+  "gamma2_final": 0.0,
+  "peak_vram_mb": 0.0,
+  "train_tokens_per_s": 142.39125667662603,
+  "train_seconds": 2.247328996658325,
+  "wall_seconds": 6.730430841445923,
+  "curve": [
+    {
+      "step": 0,
+      "loss": 6.302450656890869,
+      "aux": 2.0000038146972656,
+      "gnorm": 0.007106781005859375
+    },
+    {
+      "step": 1,
+      "loss": 6.31827974319458,
+      "aux": 2.0000152587890625,
+      "gnorm": 0.00701904296875
+    },
+    {
+      "step": 2,
+      "val_ppl": 557.1567894928952
+    },
+    {
+      "step": 2,
+      "loss": 6.3315629959106445,
+      "aux": 2.000009298324585,
+      "gnorm": 0.00695037841796875
+    },
+    {
+      "step": 3,
+      "loss": 6.320476531982422,
+      "aux": 2.000009536743164,
+      "gnorm": 0.00745391845703125
+    },
+    {
+      "step": 4,
+      "val_ppl": 557.0442925957523
+    },
+    {
+      "step": 4,
+      "loss": 6.332111358642578,
+      "aux": 2.0000109672546387,
+      "gnorm": 0.00689697265625
+    }
+  ]
+}

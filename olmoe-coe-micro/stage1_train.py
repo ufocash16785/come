@@ -60,6 +60,10 @@ class MicroLayer(nn.Module):
         chunk: int = 32,
         routing_mode: str = "free_micro",
         step2_noise: float = 0.01,
+        top_k_step1: int | None = None,
+        top_k_step2: int | None = None,
+        learnable_gamma: bool = False,
+        router2_init: str = "broadcast_noise",
     ) -> None:
         super().__init__()
         w_gate, w_up, w_down = vsl.extract_expert_weights(base_mlp)
@@ -72,7 +76,18 @@ class MicroLayer(nn.Module):
         self.n_coarse, self.S, self.d_micro, self.n_micro = n_coarse, S, d, n_micro
         self.chain_depth = chain_depth
         self.top_k_per_step = top_k_per_step
-        self.gamma2 = gamma2
+        self.top_k1 = top_k_step1 or top_k_per_step
+        self.top_k2 = top_k_step2 or top_k_per_step
+        # Learnable gate with zero init: the chain starts as an exact identity (so the arm
+        # begins at the same PPL as the lossless/orig baseline) and the second step only
+        # gets gradient once gamma moves off zero.
+        if learnable_gamma:
+            self.gamma2 = nn.Parameter(torch.zeros(()))
+            self.gamma2_init = float(gamma2)
+        else:
+            self.gamma2 = float(gamma2)
+            self.gamma2_init = float(gamma2)
+        self.learnable_gamma = learnable_gamma
         self.chunk = chunk
         self.routing_mode = routing_mode
         self.top_k = getattr(base_mlp, "top_k", 8)
@@ -89,7 +104,12 @@ class MicroLayer(nn.Module):
         broadcast = coarse_router.repeat_interleave(S, dim=0)       # [n_micro, H]
         self.router1 = nn.Parameter(broadcast.clone())
         if chain_depth >= 2:
-            self.router2 = nn.Parameter(broadcast.clone() + step2_noise * torch.randn_like(broadcast))
+            if router2_init == "copy":
+                self.router2 = nn.Parameter(broadcast.clone())
+            else:
+                self.router2 = nn.Parameter(
+                    broadcast.clone() + step2_noise * torch.randn_like(broadcast)
+                )
         self.collect = False
         self.collected: list[dict] = []
         self.aux_loss = torch.zeros(())
@@ -141,6 +161,11 @@ class MicroLayer(nn.Module):
                 outs.append(self._tile(xc, ic, wc))
         return torch.cat(outs, 0) if outs else torch.zeros_like(x)
 
+    @property
+    def gamma(self) -> float:
+        g = self.gamma2
+        return float(g.detach()) if isinstance(g, nn.Parameter) else float(g)
+
     def forward(self, hidden_states: torch.Tensor):
         b, seq, hid = hidden_states.shape
         x = hidden_states.reshape(-1, hid)
@@ -156,13 +181,13 @@ class MicroLayer(nn.Module):
             aux = torch.zeros((), device=x.device)
             step2 = None
         else:
-            w1, i1, aux1, p1 = self._route(x, self.router1, self.top_k_per_step)
+            w1, i1, aux1, p1 = self._route(x, self.router1, self.top_k1)
             h1 = self._expert_sum(x, i1, w1)
             out = h1
             aux = aux1
             step2 = None
             if self.chain_depth >= 2:
-                w2, i2, aux2, p2 = self._route(h1, self.router2, self.top_k_per_step)
+                w2, i2, aux2, p2 = self._route(h1, self.router2, self.top_k2)
                 s2 = self._expert_sum(h1, i2, w2)
                 out = h1 + self.gamma2 * s2
                 aux = aux1 + aux2
@@ -283,11 +308,17 @@ def eval_routing(micro: MicroLayer, model, val_batches, dev, n_micro):
         "tokens_measured": int(all_idx.shape[0]),
     }
     if "step2_idx" in recs[0]:
+        cont = []
+        for r in recs:
+            s1, s2 = r["step1_idx"], r["step2_idx"]
+            covered = (s2.unsqueeze(-1) == s1.unsqueeze(1)).any(-1).sum(-1).float()
+            cont.append(covered / s2.shape[-1])
+        res["mean_step2_covered_by_step1"] = float(torch.cat(cont).mean().item())
         js = []
         for r in recs:
             s1, s2 = r["step1_idx"], r["step2_idx"]
             inter = (s1.unsqueeze(-1) == s2.unsqueeze(1)).any(-1).sum(-1).float()
-            union = 2 * torch.tensor(s1.shape[-1]) - inter
+            union = s1.shape[-1] + s2.shape[-1] - inter  # step widths may differ (v1.3)
             js.append((inter / union))
         res["mean_step1_step2_jaccard"] = float(torch.cat(js).mean().item())
     return res
@@ -297,14 +328,22 @@ def eval_routing(micro: MicroLayer, model, val_batches, dev, n_micro):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", default="micro_flat",
-                    choices=["orig", "micro_flat", "micro_coe", "micro_lossless"])
+                    choices=["orig", "micro_flat", "micro_coe", "micro_coe_v13", "micro_lossless"])
     ap.add_argument("--model-id", default="allenai/OLMoE-1B-7B-0125")
     ap.add_argument("--layer-idx", type=int, default=8)
     ap.add_argument("--slices-per-expert", type=int, default=16)
     ap.add_argument("--chain-depth", type=int, default=0)  # 0 = infer from arm
     ap.add_argument("--top-k-per-step", type=int, default=0)
     ap.add_argument("--gamma2", type=float, default=0.1)
-    ap.add_argument("--chunk", type=int, default=16)
+    ap.add_argument("--learnable-gamma", action="store_true",
+                    help="v1.3: gamma2 is a parameter initialised at 0 (chain starts as identity)")
+    ap.add_argument("--top-k-step1", type=int, default=0)
+    ap.add_argument("--top-k-step2", type=int, default=0)
+    ap.add_argument("--router2-init", default="broadcast_noise", choices=["broadcast_noise", "copy"])
+    ap.add_argument("--chunk", type=int, default=16,
+                    help="tokens per gather chunk; VRAM ~ chunk*K*d_micro*H*2B*3. "
+                         "K=128 (micro_flat) needs chunk<=8 on a 24 GB card, "
+                         "K=64 (micro_coe) fits chunk=16")
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--seq-len", type=int, default=512)
@@ -328,9 +367,18 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.chain_depth == 0:
-        args.chain_depth = 2 if args.arm == "micro_coe" else 1
+        args.chain_depth = 2 if args.arm in ("micro_coe", "micro_coe_v13") else 1
     if args.top_k_per_step == 0:
         args.top_k_per_step = 64 if args.chain_depth == 2 else 128
+    # arm micro_coe_v13 = spec v1.3 proposal: same start as orig/flat + live second step
+    if args.arm == "micro_coe_v13":
+        args.learnable_gamma = True
+        args.router2_init = "copy"
+        args.gamma2 = 0.0
+        if args.top_k_step1 == 0:
+            args.top_k_step1 = 128          # iso-compute now lives in step 1 (8 coarse groups)
+        if args.top_k_step2 == 0:
+            args.top_k_step2 = 64
 
     torch.manual_seed(args.seed)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -388,12 +436,18 @@ def main() -> None:
             top_k_per_step=args.top_k_per_step,
             gamma2=args.gamma2,
             chunk=args.chunk,
+            top_k_step1=args.top_k_step1 or None,
+            top_k_step2=args.top_k_step2 or None,
+            learnable_gamma=args.learnable_gamma,
+            router2_init=args.router2_init,
             routing_mode="lossless_group" if args.arm == "micro_lossless" else "free_micro",
         ).to(device=dev, dtype=dt)
         blk.mlp = micro
         module = micro
         exp_params = [micro.micro_gate, micro.micro_up, micro.micro_down]
         rt_params = [micro.router1] + ([micro.router2] if args.chain_depth >= 2 else [])
+        if isinstance(micro.gamma2, nn.Parameter):
+            rt_params.append(micro.gamma2)
         if args.arm == "micro_lossless":
             for p in exp_params + rt_params:
                 p.requires_grad_(False)
@@ -487,8 +541,9 @@ def main() -> None:
 
         if step % 25 == 0 or step == steps - 1:
             el = time.time() - t_train0
-            print(f"  step {step:5d} loss={loss.item():.4f} aux={float(aux):.4f} "
+            print(f"  step {step:5d} loss={loss.item():.4f} aux={float(aux.detach() if torch.is_tensor(aux) else aux):.4f} "
                   f"gnorm={float(gn):.3f} lr={optim.param_groups[0]['lr']:.2e} "
+                  f"gamma={(micro.gamma if micro is not None else 0.0):+.4f} "
                   f"| {el:.0f}s ({el/max(1,step+1):.2f}s/step)")
         curve.append({"step": step, "loss": loss.item(), "aux": float(aux), "gnorm": float(gn)})
 
@@ -519,6 +574,7 @@ def main() -> None:
         "nll_start_per_window": nll0, "nll_final_per_window": nll1,
         "gsm8k_nll_start": gsm0, "gsm8k_nll_final": gsm1,
         "routing_start": routing0, "routing_final": routing1,
+        "gamma2_final": (micro.gamma if micro is not None else None),
         "peak_vram_mb": peak, "train_tokens_per_s": tok_per_s,
         "train_seconds": t_train, "wall_seconds": time.time() - t_start,
         "curve": curve,

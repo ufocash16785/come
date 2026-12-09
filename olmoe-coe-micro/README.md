@@ -178,3 +178,52 @@ Training chunk defaults to 16.
    during training instead.
 
 Run on Colab (or any >=19 GiB GPU): see `COLAB.md`, or `bash run_stage1.sh`.
+
+## Stage 1 first results (1000 steps, RTX 4090) and the corrections they forced
+
+| arm | trainable | peak VRAM | train time | val_ppl | GSM8K answer-NLL |
+|---|---|---|---|---|---|
+| `orig` | 402.78M | 15,465 MB | 22.6 min | 8.7580 -> **7.5246** (-1.2334) | 8.0540 -> 8.1957 |
+| `micro_coe` (C=2, top-64/step) | 406.85M | 17,137 MB | 94.9 min | 9.5690 -> **8.0987** (-1.4703) | 7.0423 -> 7.0778 |
+| `micro_flat` (C=1, top-128) | 404.75M | retry | retry | (first attempt crashed) | - |
+
+Corrections to earlier claims in this README:
+
+1. **Only `orig` starts on the baseline.** `micro_flat` starts at 9.5457, not 8.758: the free
+   router is 1024-way, so its top-128 weights are not the original 8-group weight split, even
+   though it selects the same 8 coarse groups. `micro_coe` starts at 9.5690 (step 1 = top-64 =
+   half width). So Gate 1's `c1` compares final values across arms that begin ~0.8 apart —
+   read the own-improvement column beside it (orig -1.23, coe -1.47).
+2. **Gate 1 FAILED on c1** (`+0.574` vs Orig, and the `> +0.5` kill threshold tripped), while
+   the CoE arm actually improved *more* than orig. The gap is the start-point asymmetry.
+3. **The chain did not form.** After 1000 steps: step1/step2 jaccard 0.0669 -> 0.0628
+   (random-overlap expectation is 6.25%), load-balance aux oscillates 2.23-2.49 without
+   converging, router gradient norm 0.07 vs 0.86 for orig, effective-count 77.6% -> 76.8%.
+   So the second step stayed an unrelated half-width expert scaled by 0.1; CoE's gain came
+   from expert fine-tuning, not from the chain.
+4. **`micro_flat` needed `--chunk 8`.** Its K=128 gather is 2x the bytes of CoE's K=64; at
+   chunk 16 the backward died with `RuntimeError: CUDA driver error: unknown error`
+   (peak would be ~3.2 GB per live gather chunk). VRAM at chunk 8: 18.8 GB.
+
+## Spec v1.3 arm: `micro_coe_v13` (same start, live second step)
+
+```bash
+python3 -u stage1_train.py --arm micro_coe_v13 --steps 500 --chunk 8 \
+    --batch 4 --seq-len 512 --grad-checkpointing
+```
+
+What it changes (all three needed together):
+
+- `gamma2` becomes a learnable parameter **initialised at 0** -> at init the layer output is
+  exactly `h1`, so the arm starts on the same PPL as `orig` instead of ~0.8 behind.
+- step 1 goes back to `top_k=128` (iso-compute lives in step 1, same width as `micro_flat`).
+- step 2 router initialises as an exact copy of step 1 (no noise), so the chain starts nested
+  and can only differentiate through training.
+
+Standing caveat this does **not** fix: `orig` fine-tunes 64 pretrained experts while the micro
+arms fine-tune 1024 slices of them with a fresh 1024-way router, so trainable counts match
+(403M vs 407M) but the *parametrisation* differs.
+
+New routing metric: with unequal step widths, jaccard is bounded by `k2/(k1+k2)`, so
+`mean_step2_covered_by_step1` (share of step-2 selections already covered by step 1) is
+reported alongside it.
