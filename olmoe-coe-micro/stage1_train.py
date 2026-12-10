@@ -240,9 +240,14 @@ class OrigCoE(nn.Module):
     """
 
     def __init__(self, base_mlp, top_k2=None, learnable_gamma=True, gamma2=0.0,
-                 flat_k=None):
+                 flat_k=None, step2_input="h1"):
         super().__init__()
         self.base = base_mlp
+        # "h1" = option A as specified in spec v1.4 (route on the MLP delta alone)
+        # "x_plus_h1" = full state (block input + this layer's delta): same magnitude as x,
+        #               so the second pass produces expert sums comparable to step 1
+        self.step2_input = step2_input
+        self._diag_done = False
         self.num_experts = base_mlp.num_experts
         self.top_k = base_mlp.top_k
         self.norm_topk_prob = base_mlp.norm_topk_prob
@@ -289,7 +294,8 @@ class OrigCoE(nn.Module):
 
         h1, logits1 = self.base(hidden_states)      # untouched pretrained path (step 1)
         h1 = h1.reshape(-1, hid) if h1.dim() == 3 else h1
-        logits2 = F.linear(h1, self.router2)
+        inp2 = x + h1 if self.step2_input == "x_plus_h1" else h1
+        logits2 = F.linear(inp2, self.router2)
         probs2 = F.softmax(logits2, dim=1, dtype=torch.float32)
         tw2, idx2 = torch.topk(probs2, self.top_k2, dim=-1)
         if self.norm_topk_prob:
@@ -298,7 +304,14 @@ class OrigCoE(nn.Module):
         frac.scatter_add_(0, idx2.reshape(-1), torch.ones(idx2.numel(), device=x.device))
         frac = frac / idx2.numel()
         aux = self.num_experts * torch.sum(frac * probs2.mean(dim=0))
-        s2, _ = moe_sum(self.base.experts, h1, idx=idx2, weights=tw2.to(h1.dtype))
+        s2, _ = moe_sum(self.base.experts, inp2, idx=idx2, weights=tw2.to(h1.dtype))
+        if not self._diag_done:
+            with torch.no_grad():
+                n = lambda t: float(t.detach().float().norm(dim=-1).mean())
+                print(f"  [norms per token] ||x||={n(x):.3f} ||h1||={n(h1):.3f} "
+                      f"||step2_in||={n(inp2):.3f} ||s2||={n(s2):.3f} "
+                      f"gamma={self.gamma:.3f} -> ||gamma*s2||={abs(self.gamma)*n(s2):.3f}", flush=True)
+            self._diag_done = True
         out = h1 + self.gamma2 * s2
         self.aux_loss = aux
         if self.collect:
@@ -443,6 +456,8 @@ def main() -> None:
     ap.add_argument("--top-k-step1", type=int, default=0)
     ap.add_argument("--top-k-step2", type=int, default=0)
     ap.add_argument("--router2-init", default="broadcast_noise", choices=["broadcast_noise", "copy"])
+    ap.add_argument("--step2-input", default="h1", choices=["h1", "x_plus_h1"],
+                    help="h1 = spec v1.4 option A; x_plus_h1 = full state (block input + delta)")
     ap.add_argument("--flat-k", type=int, default=0,
                     help="orig_flat16 equal-compute control: one pass over flat_k experts")
     ap.add_argument("--chunk", type=int, default=16,
@@ -546,7 +561,8 @@ def main() -> None:
             # separates "the chain cannot help" from "the optimiser turned it off".
             learnable = args.gamma2 == 0.0
             module = OrigCoE(orig_mlp, top_k2=args.top_k_step2 or orig_mlp.top_k,
-                             learnable_gamma=learnable, gamma2=args.gamma2).to(device=dev)
+                             learnable_gamma=learnable, gamma2=args.gamma2,
+                             step2_input=args.step2_input).to(device=dev)
             rt = [module.router2]
             if isinstance(module.gamma2, nn.Parameter):
                 rt.append(module.gamma2)
