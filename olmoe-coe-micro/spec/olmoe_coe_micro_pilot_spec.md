@@ -1,152 +1,159 @@
-# OLMoE-1B-7B 無損切片微專家 ＋ CoE 接力測試規格書（4090 單卡 Pilot Spec v1.4）
+# OLMoE-1B-7B 微創切片／CoE／多跳 測試規格書（4090 單卡 Pilot Spec v1.5）
 
-> 來源：Cash 提供的 Gemini 共享稿（https://share.gemini.google/owARSWD6goIP）逐段轉錄，LaTeX 已重整為可讀形式；**§3.4 的結算數字是本次本地實測填入**（原文該節僅有判準，尚無結果）。
-> 實作目錄：`~/projects/olmoe-coe-micro/`（`vendor/verify_olmoe_lossless_split.py` 原檔 md5 `1a36432dd75ee85d5af4a3a98f788750`）。
+**v1.5 是路徑盤點與結案版：不執行任何新實驗。** 本版只做三件事——(1) 把已經有證據的路徑正式封死，(2) 列出仍有空間的方向與其代價，(3) 寫明「要變好必須先成立什麼」。後續任何 arm 的啟動都必須通過 §4 的 gate 與 §3 的前置條件。
+
+實作目錄：`~/projects/olmoe-coe-micro/`（`vendor/verify_olmoe_lossless_split.py` 原檔 md5 `1a36432dd75ee85d5af4a3a98f788750`）。結案數據表：`spec/olmoe_coe_micro_pilot_spec_v1.5_closing.md`、`results/*.json`。
 
 ---
 
 ## 0. 版本變更記錄
 
-### v1.3 → v1.4（2026-12-09：指標稽核 ＋ 選項 A ＋ v1.3 前置門檻 ＋ Stage 1b）
+### v1.4 → v1.5（2026-12-10）
 
-1. **納入 v1.2 Stage 1 實測與 `audit_metrics.py` 稽核**（附錄 D）：
-   - 剔除 `GSM8K answer-NLL`：120 題稽核顯示 base model 的單 token 答案接近瞎猜（正解 `7.9602` vs 借來的錯解 `8.7423`，分離度僅 `0.7822` nats，每題平均 `1.1` token），跨組 `~1.0` nat 差異屬邊際分佈噪音。
-   - 主指標鎖定 **WikiText-2 held-out PPL（逐窗配對 CI）**；任務指標改用本地快取的 **MMLU / ARC 選擇題 logprob**。
-2. **鎖定 CoE 路由語意為選項 (A)**：Step $t \ge 2$ 的 Router 接收殘差狀態 $h^{(t-1)}$（例如 `h1`），不是原始輸入 $x$，維持真正的序列接力
-   $$h^{(t)} = h^{(t-1)} + \gamma_t \cdot \text{step}_t\!\left(h^{(t-1)}\right)$$
-   - 因此 `step 0` 的 `mean_step2_covered_by_step1` 實測 `0.23–0.26`（隨機期望 `0.0625` 的約 4 倍）屬**正常**，不再要求 init 時 $\approx 1.0$。
-3. **明定 v1.3 前置完成標準**：`micro_coe_v13` 跑完 500 steps 並通過與 `micro_flat @ 500`（`8.0977`）的配對檢定，才可解鎖 Stage 1b；否則觸發止損。
-4. **整併 Stage 1b `Micro-CoE-Decay`**：繼承 $K_1 = 128 \to K_2 = 64 \to K_3 = 32 \to \dots$（下限 $K_{\min}$）的逐輪砍半名額。
+1. **單層 CoE 結案**：第三條止損觸發（可學習 γ、γ∈{0.1,0.3,1.0} 固定、完整狀態輸入全強度，無一能顯著贏過 `orig`；最完整的一支顯著更差）。
+2. **新增 §2 路徑台帳**：封死 6 條（含一條以恆等式封死），仍有空間 5 條。
+3. **新增 §3 改善條件**：六個必須先成立的前提（重訓、解除共用專家表、對照組收斂、算力基準、能力指標、規模）。
+4. **新增 §4 判準修訂**：廢除單點 final PPL 比較；所有比較必須同時贏「1× 原版」與「同算力 2× 原版」兩條線；事前註冊「比較對象」而不只是門檻。
+5. **新增 §5 多跳三族定義與經濟學**（早退／跳層／循環），並標明哪一族「省算力不買能力」、哪一族「花算力買能力但必須重訓」。
+
+### v1.3 → v1.4（2026-12-09）
+
+- 剔除 GSM8K answer-NLL（120 題稽核：每題僅 1.1 token，正解 7.9602 vs 錯解 8.7423，分離度 0.7822 nats）。
+- 鎖定 CoE 路由語意為選項 A（step t≥2 接收 $h^{(t-1)}$）；修正 step-0 containment 判準（`0.23–0.26` 為隨機期望 `0.0625` 的約 4 倍，屬正常）。
+- 定義 Gate 1-v13；整併 Stage 1b `Micro-CoE-Decay`（後因前置門檻未過而未啟動）。
 
 ### v1.1 → v1.2（2026-12-08）
 
-- Stage 0 三段基線全過（`G0.a rel_err=5.431e-07`、`G0.b 0.25 ULP`、`G0.c ΔPPL=+0.000698`），定案 `bf16_compute_fp32_router` 與 §1.3 `chunk_tokens` 規範。
+- Stage 0 三段基線全過，定案 `bf16_compute_fp32_router` 與 `chunk_tokens` 規範。
 
 ---
 
-## 1. 數值與硬體規範
+## 1. 已完成且不可再議的基線
 
-### 1.1 微專家層精度邊界（`bf16_compute_fp32_router`）
+### 1.1 Stage 0（無損性，PASS）
 
-1. 骨幹與層外介面維持 `torch.bfloat16`；基底權重 ~13.99 GB（推論峰值 `13,987 MB`）。
-2. 路由 fp32：`router_logits = F.linear(x.float(), router_w.float())`，`softmax(..., dtype=torch.float32)`、`topk` 於 fp32；選中權重最後才轉 bf16。
-3. 專家計算 bf16：gather 後以 bf16 `einsum` 算 SwiGLU（cuBLAS bf16 GEMM 內部 fp32 累加）。
-4. 出層轉回 bf16；訓練採 `8-bit Adam`。
-5. `fp32_all` 僅保留為診斷對照組，不得作為部署設定。
-
-### 1.2 4090（24 GB）記憶體預算與訓練設定（實測）
-
-| 設定 | 峰值 VRAM | 備註 |
+| 檢查 | 判準 | 實測 |
 |---|---|---|
-| 原版 OLMoE（16 層 bf16） | `13,987 MB` 推論 / `15.5 GB` 訓練 | `orig` 22.6 min / 1,000 steps |
-| 切片 + bf16 專家 + fp32 路由（推論） | `16,115 MB` | `chunk_tokens=32` |
-| 切片訓練（`micro_flat` / `micro_coe` / `v13`） | `17.1 GB` | `--chunk 8 --batch 4 --seq-len 512 --grad-checkpointing`（93–95 min / 1,000 steps；v13 8.5 s/step） |
+| G0.a fp32 數學等價 | `rel_err < 1e-5` | `5.431e-07`（router logits 差 `0.0`） |
+| G0.b bf16 切片前向 | `L8 max ≤ 2 ULP` | `0.25 ULP`（abs `1.5625e-02`，25,550 tokens） |
+| G0.c 功能等價（PPL） | $\lvert\Delta PPL\rvert \le 0.02$ | `8.758699` vs `8.758001`（`+0.000698`，CI 跨 0） |
 
-- **Standing caveat（參數化差異）**：`orig` 微調 64 個預訓練專家（403M）；micro 組以全新的 1024-way router 微調 1,024 個切片（407M）。參數量相近但參數化不同。
+### 1.2 三條止損（全部已觸發）
 
-### 1.3 Token 切塊規範（mandatory）
+| # | 觸發 | 結果 |
+|---|---|---|
+| K1 | v1.2 微專家切片 | `micro_coe 8.0987` 輸 `orig 7.5246` 達 `+0.574`，且顯著輸 `micro_flat`（`+0.0434`，CI 全正） |
+| K2 | v1.3 `micro_coe_v13` | `8.3271` vs `micro_flat@500 8.0977` → `+0.2294`，Gate 1-v13 FAIL |
+| K3 | v1.4 單層 CoE | 四個 γ 設定對 `orig` 全為 null；`x+h1 γ=1.0` 顯著較差 `+0.00502 [+0.00182,+0.00845]` |
 
-gather 需 ~100 MB/token（512 tokens 一次展開約 51 GB，必爆）。**推論預設 `chunk_tokens=32`；訓練實測 `--chunk 8`。** K=128（`micro_flat` / v13 step 1）在 chunk 16 下 backward 會以 `CUDA driver error: unknown error` 崩潰。
+### 1.3 v1.5 的算力基準線（**所有新機制的門檻**）
 
----
+```
+orig 1000 步（1× FLOPs）   8.7580 → 7.5246
+orig 2000 步（2× FLOPs）   8.7580 → 7.4877      ← 2× 算力買到 −0.037 PPL
+本輪所有 CoE 效應量        |Δ| ≤ 0.005 PPL     ← 比基準線小 7 倍
+```
 
-## 2. 可調變數定義
-
-| 變數 | 符號 | 預設 | 掃描範圍 | 說明 |
-|---|---|---|---|---|
-| `model_id` | — | `allenai/OLMoE-1B-7B-0125` | — | 禁 GGUF |
-| `target_layer_indices` | — | `[8]` | `[8]`, `[4,8,12]` | 切片層 |
-| `slices_per_expert` | $S$ | `16` | `16` (d=64, N=1024), `64` (d=16, N=4096) | 每專家切分數 |
-| `micro_precision` | — | `bf16_compute_fp32_router` | 鎖死 | 層內精度 |
-| `chunk_tokens` | — | `32` 推論 / `8` 訓練 | `8`, `16`, `32` | 切塊 |
-| `chain_depth` | $C$ | `2`（v1.3） | `1`, `2`, `3`, `4` | 接力步數（3/4 屬 Stage 1b） |
-| `coe_step_input` | — | `residual_h`（選項 A） | 鎖死 | Step $t\ge2$ 接 $h^{(t-1)}$ |
-| `top_k_schedule` | — | `micro_coe_v13` (`[128, 64]`) | `micro_coe_v13`, `halving_decay` | `halving_decay`: $K_t=\max(K_{\min},\lfloor K_1/2^{t-1}\rfloor)$ |
-| `k_min` | $K_{\min}$ | `16` | `16`, `32` | 砍半下限 |
-| `routing_mode` | — | `free_micro` | `lossless_group`, `free_micro` | `free_micro` 起點 `val_ppl=9.5457` |
-| `router_init_mode` | — | `step1_exact_copy` | `step1_exact_copy` | Step $t\ge2$ Router 無雜訊複製 Step 1 |
-| `step_residual_scale` | $\gamma_t$ | `0.0 (learnable)` | `0.0 (learnable)` | $\gamma_{t\ge2}$ 可學習、初值 0 |
-| `load_balance_coef` | $\beta_{lb}$ | `0.01` | `0.0`, `0.01` | 輔助負載平衡 |
+**任何「多花算力」的機制，null hypothesis 不是 1× 原版，而是「把同樣算力交給原版」。** 打不贏 `−0.037 @ 2×` 的，一律視為變相加算量，不得宣稱機制有效。
 
 ---
 
-## 3. 分階段測試協議
+## 2. 路徑台帳（Path Ledger）
 
-### Stage 0：無損性與功能等價（已完成，PASS）
+### 2.1 已封死（有證明或強證據，**不得再花 GPU**）
 
-| 檢查 | 判準 | 實測 | 結果 |
+| # | 路徑 | 封死理由 | 證據 |
 |---|---|---|---|
-| G0.a fp32 數學等價 | `rel_err < 1e-5` | `5.431e-07`（router logits 差 `0.0`） | PASS |
-| G0.b bf16 切片前向 | `L8 max ≤ 2 ULP` | `0.25 ULP`（abs `1.5625e-02`，25,550 tokens） | PASS |
-| G0.c 功能等價（PPL） | $\lvert\Delta PPL\rvert \le 0.02$ | `8.758699` vs `8.758001`（`+0.000698`，CI 跨 0） | PASS |
+| **P1** | 單層硬切 1,024 微專家＋自由路由 | 切片把 64 個預訓練專家打散成 1,024 個半成品，等算量下絕對表徵更差（且多付 1.5 GB VRAM、4× 時間） | `micro_flat 8.0553`（+0.53）、`micro_coe 8.0987` |
+| **P2** | 微專家 CoE（C=2、每步 top-64，選項 A） | 起點即半寬（9.5690 vs 8.7580），第二輪學不到互補（jaccard 0.067→0.063） | `micro_coe_v13 8.3271` vs `flat@500 8.0977` |
+| **P3** | 名額逐輪砍半 `Micro-CoE-Decay`（C=3/4） | 前置門檻（Gate 1-v13）未過，依 §4 止損不得啟動 | K2 |
+| **P4a** | 兩段式路由「先 top-16 再從中 top-8」**且兩段用同一組分數** | **數學恆等**：$\operatorname{argtop8}_{S_{16}}(w) = \operatorname{argtop8}_{\text{all}}(w)$，因為 top-8 ⊆ top-16。輸出與原版逐位相同 | 一行證明 |
+| **P5** | **事後接**循環／接力到預訓練層（共用專家表，任何 γ） | 預訓練層不是精修算子：`F∘F` 無收縮保證，且擾動會被後 8 層放大（實測 1 ULP → logits 差 1.11）。量級問題可修（`‖h1‖/‖x‖=2%`），但修好後 `x+h1 ≈ x` 又使第二輪變成第一步的近似重複（containment 0.993） | γ→0.0023；`x+h1 γ=1.0` 顯著較差 |
+| **P6** | 用「加寬」換算力（單趟 top-16、質量重標） | 顯著較差；且它連「原版 top-8」的品質都保不住 | `flat16 7.5488`，`+0.00321 [+0.00139,+0.00510]` |
 
-### Stage 1a（v1.3 前置實驗）：可學習第 2 步接力是否有效
+補充（P4 的邊界）：P4b「兩段式路由但**第二段用獨立分數**」**未被本輪測過**，但它不屬於「有空間」而是「預測為負」——兩段獨立時複合選取是「16 個候選中的 8 個」，與預訓練真實 top-8 的期望重疊僅 `8×16/64 = 2` 個，即丟掉 6 個模型原本要用的專家，比已證實較差的 P6 更糟。**除非滿足 §3 的 C1＋C2，否則不得啟動。**
 
-```
-python3 -u stage1_train.py --arm micro_coe_v13 --steps 500 --chunk 8 \
-    --batch 4 --seq-len 512 --grad-checkpointing
-```
+### 2.2 仍有空間（本輪未否定，但都有前置條件）
 
-實作規格（選項 A 定案）：
-1. $\gamma_2$ 可學習、初值 `0`（起跑 `val_ppl = 9.5457`，與 `micro_flat` 同一起跑線）。
-2. Step 1 維持 `top_k=128`；Step 2 Router 無雜訊複製 Step 1、`top_k=64`，輸入為殘差狀態 `h1`。
-3. 記錄 `val_ppl`、$\gamma_2$ 軌跡、`jaccard_overlap`、`mean_step2_covered_by_step1`（step 0 基線 `0.23–0.26`，隨機期望 `0.0625`）。
+| # | 路徑 | 為何仍有空間 | 必要前提 |
+|---|---|---|---|
+| **R1** | **從零訓練的循環深度**（looped depth，權重共享的層反覆執行） | 文獻中唯一有正結果的循環形式（recurrent depth 類工作）。本輪只否定「事後接」，未觸及「從訓」 | C1（重訓＋loop 次數隨機化）、C4、C5 |
+| **R2** | **Input re-injection**（回頭「重新取用」證據，而非倒帶執行） | 保留因果前綴、可與 KV cache 共存、不需循環；是「回頭看證據」最便宜的架構實作 | C1、C4；需與「2× 算力」基準比 |
+| **R3** | **跨層路由**（token 選擇不同深度的專家表／不同層的 block） | 與「同層加寬」性質不同，是**容量分配**問題，不是重複計算 | C1、C2、C4 |
+| **R4** | **早退／Mixture-of-Depths**（省算力族） | 目標是效率而非能力，風險低、文獻成熟；與上述各條正交 | 需訓練校準的 exit head；評比用「FLOPs–品質曲線」而非單點 PPL |
+| **R5** | **指標與訓練預算本身** | 本輪全部 null 都建立在「1000 步、2.05M tokens、PPL」上；`orig` 到 1000 步仍在緩降 | C3、C5 |
 
-**Gate 1-v13（解鎖 Stage 1b 的必要條件）**
-1. 跑完 500 steps 並完成 WikiText-2 逐窗配對評估（對比 `micro_flat @ 500 = 8.0977`），連同 `audit_metrics.py` 結果 commit 進 v6。
-2. `micro_coe_v13` 的 `val_ppl` 必須**顯著優於** `micro_flat @ 500`（逐窗配對 NLL 的 95% CI 全在 0 之下），且 $\lvert\gamma_2\rvert > 0.01$、`mean_step2_covered_by_step1 > 0.12` 且未鎖死。
-3. 任務指標（選跑）：本地快取 MMLU / ARC logprob（**禁用 GSM8K answer-NLL**）。
+### 2.3 多跳三族的經濟學（v1.5 新增，避免再混淆）
 
-### 3.4 本次結算（2026-12-09，本地實測填入）
+| 族 | 算力方向 | 是否買能力 | 事後接可行嗎 | 風險 |
+|---|---|---|---|---|
+| 早退 early exit | **省** | 否（換效率） | 需要校準的出口 head | 低（不破壞因果前綴） |
+| 跳層 layer skip / MoD | **省** | 否 | 通常掉品質 | 中（需從訓學會「這層不需要」） |
+| 循環 recurrent depth（含往回跳） | **花** | 是（唯一有此可能） | **否，本輪已證**（P5） | 高（破壞「每層精修同一表徵」的契約、KV 無法重用） |
 
-```
-arm                steps  val_ppl   Δ        gamma2      containment  jaccard
-micro_flat @500    500    8.0977    —         —            —            —
-micro_coe_v13      500    8.3271    —         +0.0100      0.2609       0.1054
-orig @500          500    7.5623    —         —            —            —
-```
-
-- **c1 FAIL**：`v13 (8.3271)` 比 `flat@500 (8.0977)` **差 +0.2294**；連用對 v13 最有利的比較對象 `flat@1000 (8.0553)` 也差 `+0.2718`，逐窗配對 `mean NLL Δ = +0.03318`、`CI95 [+0.02873, +0.03795]`（**全在 0 之上**，即顯著更差）。
-- **c2 PASS（勉強）**：$\lvert\gamma_2\rvert = 0.0100$，剛過 0.01 → 第二步確實有梯度、但只學到 1% 的縮放。
-- **c3 PASS**：`containment 0.2609 > 0.12`；jaccard `0.0935 → 0.1054`，兩步仍近乎無關。
-- **Gate 1-v13 判定：FAIL** → 依 §4 觸發止損：**不啟動 Stage 1b `Micro-CoE-Decay`、不放大到 A100 多層**。
-
-### Stage 1b：`Micro-CoE-Decay`（**未啟動**，Gate 1-v13 未過）
-
-選取規則繼承 v1.3（$\gamma_t=0$ 可學習、複製 Router、選項 A），每輪皆從全部 1,024 個微專家自由挑選，名額逐輪砍半並維持下限：
-$$K_t=\max\left(K_{\min},\ \left\lfloor K_1/2^{\,t-1}\right\rfloor\right)$$
-掃描 `C=3`（`[128, 64, 32]`）與 `C=4`（`[128, 64, 32, 16]`），$K_{\min}\in\{16,32\}$，與 `micro_coe_v13` 比較多輪接力的邊際增益與 `tokens/s`／VRAM 成本。
-
-### Stage 2：持續學習寫入與抗遺忘（未啟動）
-
-凍結資料協定（TriviaQA 寫入 ＋ NQ／MMLU／ARC 遺忘回測），比較最佳 CoE 架構 vs `orig` 粗粒度專家微調 vs 全層微調。
+成本參考：一個 hop ≈ 多跑一層 ≈ **+6% 前向**（16 層模型），且**KV/狀態無法重用**；因此「往回跳一次」的誠實對照是「多跑一次模型」，即 §1.3 的 `−0.037 PPL @ 2×`。
 
 ---
 
-## 4. 止損門檻（Kill Criteria）
+## 3. 改善條件：要變好必須先成立什麼
 
-- **Stage 0**：已全部通過。
-- **v1.2 Stage 1（已觸發）**：`micro_coe (8.0987)` 輸 `orig (7.5246)` 達 `+0.574`，且顯著輸 `micro_flat (+0.0434, CI 全正)` → v1.2 配置淘汰。
-- **v1.3 前置止損（本次已觸發）**：`micro_coe_v13 @ 500` 無法顯著擊敗 `micro_flat @ 500`（實測反向差 `+0.2294`）→ **立即停止 Stage 1b 與 A100 多層擴展；正式對「單層硬切 1,024 切片 + 自由路由」止損**，轉向保留 64 個預訓練粗專家的替代方案（`Orig-OLMoE` ＋ CoE，或外掛微專家殘差）。
+按重要性排序。**未滿足 C1–C4 任一項的實驗，其結果不得用來支持或否定對應機制。**
+
+- **C1（最重要）必須重訓。** 循環／跨層路由不能在「事後接」的設定下評估。最低要求：從零訓練（或至少 10× 現行 token 預算，≥20M tokens），且循環次數要隨機化（1..K）並對 loop 反向傳播。理由是 P5 顯示事後接必然 null，而文獻的正結果全部來自從訓。
+- **C2 解除「共用專家表」。** 本輪所有變體的第二輪都重用同一批專家，因此「接力」在數學上只能是加寬或重複。要有互補性，第二輪需要**獨立參數**（容量真實增加）——但那已經變成「加層」而非「接力」，必須重新定義問題與其算力對照。
+- **C3 對照組必須先收斂。** `orig` 在 1000→2000 步仍從 7.5246 降到 7.4877。任何在未收斂預算下的比較，都無法區分「機制有效」與「訓練不足」。要求：先用學習曲線確定平台，再比較。
+- **C4 算力基準。** 所有新機制必須同時贏過 (i) 同 steps 的原版、(ii) **同算力的原版**（目前 `−0.037 PPL @2×`）。
+- **C5 需要能力指標。** PPL 對離散路由改動太鈍（本輪效應量 ≤0.005）。要求：MMLU／ARC 選擇題 logprob（本地快取已具備）或合成多步任務，並用逐題配對＋bootstrap CI。禁止 GSM8K answer-NLL（v1.4 已剔除）。
+- **C6 規模。** 單層改動的效應上限本來就小。要嘛多層（`[4,8,12]`），要嘛承認效應量小到不足以宣稱，改以「機制診斷」（γ、路由重疊、範數）作為主要產出。
 
 ---
 
-## 附錄 A–C：Stage 0 精簡紀錄
+## 4. 判準修訂（v1.5 Gate 模板）
 
-- **A（v1.0 五模式）**：`bf16`、`fp32_weighted_sum`、`fp32_down_proj`、`fp32_layer`、`fp32_layer_router` 的 L8 `max_abs_diff` 全為 `1.5625e-02`（1 ULP）→ `1e-3` 門檻物理不可達。
-- **B（25k tokens）**：`orig 8.758001` vs `bf16 + fp32 router 8.758699`（`+0.000698`，`0.25 ULP`）。
-- **C（機制）**：浮點加法不具結合律，16 段 64 維 vs 1 段 1,024 維在 fp32 差 `~1e-7`，轉 bf16 時於捨入邊界差 1 ULP。
+### 4.1 廢除
 
-## 附錄 D：v1.2 Stage 1 實測（1,000 steps）與稽核
+- ULP／argmax 全等類判準（v1.1 已廢；bf16 下物理不可達）
+- `GSM8K answer-NLL`（v1.4 已廢；每題 1.1 token，正解與錯解只差 0.78 nats）
+- **單點 final PPL 跨臂比較**（本版廢除；起點不同與預算不同都會污染結論）
 
-```
-arm          start    final     Δ        eval 250/500/750        peak    time
-orig         8.7580   7.5246   −1.2334   7.7623/7.5623/7.5240    15.5GB  22.6m
-micro_flat   9.5457   8.0553   −1.4904   8.3727/8.0977/8.0587    17.1GB  93.2m
-micro_coe    9.5690   8.0987   −1.4703   8.3814/8.1341/8.1029    17.1GB  94.9m
-```
+### 4.2 新 Gate 三件套（任何 arm 啟動前先寫死）
 
-- **Gate 1**：`c1 FAIL`（`8.0987` vs `7.5246`，`+0.574 > 0.2`）、`c2 FAIL`（CoE 對 Flat 逐窗 `Δ = +0.00537`，`CI95 [+0.00389, +0.00688]`）。
-- **`audit_metrics.py`**：
-  1. GSM8K 管道無誤（一般文字 pooled NLL `1.7380 nats` / PPL `5.69`，與模型 val PPL 同量級），但每題僅 `1.1` token，正解 `7.9602` vs 錯解 `8.7423` 僅差 `0.7822` nats → 已剔除。
-  2. `router2 == router1` 為 `True`；同輸入 `x` 下 containment `1.0000`、jaccard `0.5000`（指標定義正確）；實測 `0.2322–0.2559` 係因 Step 2 接收 `h1`，為隨機期望 `0.0625` 的約 4 倍。
+- **G.a 等起點**：兩臂 step-0 PPL 差 ≤ `1e-3`，否則必須在報告中明確列出 `start handicap` 並改用「自身進步量」呈現。
+- **G.b 雙對照**：逐窗配對 NLL 的 `95% CI` 全負才算贏，且**同時**要贏 `1× 原版` 與 `同算力原版`。
+- **G.c 機制診斷**：必須同時報告 γ／路由重疊（jaccard、containment）／輸入輸出範數（`‖x‖,‖h1‖,‖s2‖`）。若 γ 停在 ~0 或重疊 ~1，先判「機制未被使用」，不得直接宣稱「機制無效」。
+
+### 4.3 事前註冊「比較對象」
+
+v1.5 明文規定：**比較對象只能是「同資料、同步數、同算力的原版 arm」**。不得用「勝過自己的舊版本」「勝過可學習 γ 版」等替代。此條來自本輪一次真實失誤：曾以「γ=1.0 顯著優於可學習 γ」誤讀為機制有效，實際對 `orig` 是 null。
+
+---
+
+## 5. 本版明確不做（non-goals）
+
+- 不執行 P4b（獨立分數的兩段式路由）、P5（事後接循環）的任何延伸。
+- 不在 24 GB 上做多層 CoE 或 Stage 1b（C=3/4）。
+- 不以 PPL 作為唯一能力指標。
+- 不在未滿足 C1–C4 的前提下啟動任何 R1–R3 實驗。
+
+---
+
+## 附錄 A：Stage 0 精簡紀錄
+
+- v1.0 五模式（`bf16`、`fp32_weighted_sum`、`fp32_down_proj`、`fp32_layer`、`fp32_layer_router`）的 L8 `max_abs_diff` 全為 `1.5625e-02`（1 ULP）→ `1e-3` 門檻物理不可達。
+- 25k tokens：`orig 8.758001` vs `bf16 + fp32 router 8.758699`（`+0.000698`，`0.25 ULP`）。
+- 機制：浮點加法不具結合律，16 段 64 維 vs 1 段 1,024 維在 fp32 差 `~1e-7`，轉 bf16 時於捨入邊界差 1 ULP。
+
+## 附錄 B：結案數據
+
+完整表格見 `spec/olmoe_coe_micro_pilot_spec_v1.5_closing.md`；原始數據 `results/stage1_*.json`，log 於 `logs/`。
+
+關鍵量級對照（per-token L2 範數，第 8 層）：
+`‖x‖ = 24.267`、`‖h1‖ = 0.479`（**2.0%**）、`‖x+h1‖ = 24.282`、`‖s2‖ = 0.493`。
+→ 選項 A 的第二輪輸出量級約為第一輪的 0.4%，這是四個 γ 全數 null 的直接原因。
+
+## 附錄 C：可複用的工程結論
+
+- 微專家 per-token gather 在**訓練**時必須逐切塊 activation checkpointing（否則 2048 tokens ≈ 205 GB）。
+- 訓練切塊需隨 `top_k` 縮放：K=128 → `--chunk 8`；K=64 → `--chunk 16`。
+- WSL 崩潰簽名：backward 出現 `CUDA driver error: unknown error` ＋ 退出時 `Too many open files`（預設 `ulimit -n` = 1024）。修法：`ulimit -n 65536` 且移除 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`；修好後同一 arm 可完成（峰值 15.5 GB）。
+- 結果穩定性：同碼同 seed 重跑 `orig`，逐窗配對差 `+0.00015`（CI `[−0.00027,+0.00060]`），可作為 harness 的再現性基準。
